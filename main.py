@@ -1,0 +1,1007 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+import flet as ft
+
+from salary_logic import (
+    CalculatorEngine,
+    SalaryConfig,
+    ShiftCalculation,
+    ShiftRecord,
+    ShiftStore,
+    calculate_shift_from_hours,
+    calculate_shift_from_times,
+    format_minutes_hm,
+    format_yen,
+    summarize_shifts,
+)
+
+WEEKDAYS_JA = ["月", "火", "水", "木", "金", "土", "日"]
+
+BG_DARK = "#0F1218"
+CARD_BG = "#181C24"
+PANEL_BG = "#222733"
+ACCENT_ORANGE = ft.Colors.ORANGE_600
+ACCENT_TEAL = ft.Colors.TEAL_400
+TEXT_MUTED = ft.Colors.BLUE_GREY_200
+
+
+def today_label() -> str:
+    now = datetime.now()
+    return f"{now.month:02d}/{now.day:02d} ({WEEKDAYS_JA[now.weekday()]})"
+
+
+class CalcButton(ft.Button):
+    """元の Flet Calculator を継承した丸みのある電卓ボタン。"""
+
+    def __init__(
+        self,
+        label: str,
+        on_click,
+        *,
+        bgcolor: str,
+        color: str = ft.Colors.WHITE,
+        expand: int = 1,
+        height: int = 52,
+    ) -> None:
+        super().__init__(
+            content=ft.Text(label, size=18, weight=ft.FontWeight.W_600),
+            data=label,
+            on_click=on_click,
+            bgcolor=bgcolor,
+            color=color,
+            expand=expand,
+            height=height,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=14),
+                padding=0,
+            ),
+        )
+
+
+def make_chip(label: str, on_click, *, data=None, active: bool = False) -> ft.Button:
+    """クイック入力用のコンパクトなチップボタン。"""
+    return ft.Button(
+        content=ft.Text(label, size=12, weight=ft.FontWeight.W_500),
+        data=label if data is None else data,
+        on_click=on_click,
+        bgcolor=ACCENT_ORANGE if active else PANEL_BG,
+        color=ft.Colors.WHITE,
+        height=32,
+        style=ft.ButtonStyle(
+            shape=ft.RoundedRectangleBorder(radius=10),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+        ),
+    )
+
+
+def make_stat_tile(title: str, value_control: ft.Text, accent: str = ft.Colors.WHITE) -> ft.Container:
+    """サマリー数値を表示するミニタイル。"""
+    value_control.color = accent
+    return ft.Container(
+        expand=True,
+        bgcolor=PANEL_BG,
+        border_radius=12,
+        padding=10,
+        content=ft.Column(
+            spacing=2,
+            controls=[
+                ft.Text(title, size=11, color=TEXT_MUTED),
+                value_control,
+            ],
+        ),
+    )
+
+
+class SalaryCalculatorApp(ft.Container):
+    """Flet Calculator 改良版：給料計算＆シフト管理＆高機能電卓アプリ。"""
+
+    def __init__(self, page: ft.Page, store: ShiftStore | None = None) -> None:
+        super().__init__()
+        self.app_page = page
+        self.store = store or ShiftStore()
+        self.config, self.shifts = self.store.load()
+        self.calc_engine = CalculatorEngine()
+        self.input_mode: str = "time"  # "time" | "hours"
+        self.latest_calc: ShiftCalculation | None = None
+
+        self.width = 480
+        self.bgcolor = CARD_BG
+        self.border_radius = ft.BorderRadius.all(22)
+        self.padding = 18
+
+        self._build_controls()
+        self._recalculate_preview(update_ui=False)
+        self._refresh_summary(update_ui=False)
+        self._refresh_calc_display(update_ui=False)
+
+    def show_toast(self, message: str) -> None:
+        self.app_page.show_dialog(
+            ft.SnackBar(content=ft.Text(message, color=ft.Colors.WHITE), bgcolor=PANEL_BG)
+        )
+
+    def _save_state(self) -> None:
+        self.store.save(self.config, self.shifts)
+
+    # ------------------------------------------------------------------
+    # UI 構築
+    # ------------------------------------------------------------------
+    def _build_controls(self) -> None:
+        self.header_wage_badge = ft.Container(
+            bgcolor=PANEL_BG,
+            border_radius=12,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            content=ft.Text(
+                f"標準時給 {format_yen(self.config.hourly_wage)}",
+                size=12,
+                color=ACCENT_TEAL,
+                weight=ft.FontWeight.W_600,
+            ),
+        )
+
+        header = ft.Row(
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Row(
+                    spacing=8,
+                    controls=[
+                        ft.Icon(ft.Icons.CALCULATE_ROUNDED, color=ACCENT_ORANGE, size=26),
+                        ft.Column(
+                            spacing=0,
+                            controls=[
+                                ft.Text(
+                                    "給料かんたん電卓",
+                                    size=18,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=ft.Colors.WHITE,
+                                ),
+                                ft.Text(
+                                    "Flet Calculator 改良版",
+                                    size=11,
+                                    color=TEXT_MUTED,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                self.header_wage_badge,
+            ],
+        )
+
+        self.tab_shift_tab = ft.Tab(label="かんたん給料")
+        self.tab_calc_tab = ft.Tab(label="給料電卓")
+        self.tab_summary_tab = ft.Tab(label=f"月間まとめ ({len(self.shifts)})")
+        self.tab_bar = ft.TabBar(
+            scrollable=False,
+            indicator_color=ACCENT_ORANGE,
+            label_color=ft.Colors.WHITE,
+            unselected_label_color=TEXT_MUTED,
+            tabs=[self.tab_shift_tab, self.tab_calc_tab, self.tab_summary_tab],
+        )
+        self.tabs = ft.Tabs(
+            length=3,
+            selected_index=0,
+            on_change=self._on_tab_change,
+            content=self.tab_bar,
+        )
+
+        self.shift_view = self._build_shift_view()
+        self.calc_view = self._build_calc_view()
+        self.summary_view = self._build_summary_view()
+
+        self.calc_view.visible = False
+        self.summary_view.visible = False
+
+        self.content = ft.Column(
+            spacing=14,
+            controls=[
+                header,
+                self.tabs,
+                self.shift_view,
+                self.calc_view,
+                self.summary_view,
+            ],
+        )
+
+    def _build_shift_view(self) -> ft.Container:
+        self.mode_time_btn = make_chip(
+            "時刻で入力 (開始〜終了)", self._set_input_mode, data="time", active=True
+        )
+        self.mode_hours_btn = make_chip(
+            "時間数で入力 (○.○h)", self._set_input_mode, data="hours", active=False
+        )
+
+        self.wage_field = ft.TextField(
+            label="時給 (円)",
+            value=str(self.config.hourly_wage),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+            expand=True,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        self.transport_field = ft.TextField(
+            label="交通費 (円)",
+            value=str(self.config.default_transport),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+            expand=True,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        wage_presets = ft.Row(
+            wrap=True,
+            spacing=6,
+            controls=[
+                make_chip(f"¥{w:,}", self._set_wage_preset, data=w)
+                for w in (1100, 1200, 1300, 1500, 1800)
+            ],
+        )
+
+        # 時刻モード
+        self.start_field = ft.TextField(
+            label="開始 (HH:MM)",
+            value="09:00",
+            dense=True,
+            expand=True,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        self.end_field = ft.TextField(
+            label="終了 (HH:MM)",
+            value="18:00",
+            dense=True,
+            expand=True,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        shift_presets = ft.Row(
+            wrap=True,
+            spacing=6,
+            controls=[
+                make_chip("早番 9-17", self._set_shift_preset, data=("09:00", "17:00", 45)),
+                make_chip("通し 9-18", self._set_shift_preset, data=("09:00", "18:00", 60)),
+                make_chip("夕方 17-22", self._set_shift_preset, data=("17:00", "22:00", 0)),
+                make_chip("夜勤 22-05", self._set_shift_preset, data=("22:00", "05:00", 60)),
+            ],
+        )
+        self.time_inputs_box = ft.Column(
+            spacing=8,
+            controls=[
+                ft.Row(spacing=10, controls=[self.start_field, self.end_field]),
+                shift_presets,
+            ],
+        )
+
+        # 時間数モード
+        self.hours_field = ft.TextField(
+            label="勤務時間 (h)",
+            value="8.0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+            expand=True,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        self.night_hours_field = ft.TextField(
+            label="うち深夜 (h)",
+            value="0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+            expand=True,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        hour_chips = ft.Row(
+            wrap=True,
+            spacing=6,
+            controls=[
+                make_chip("+0.5h", self._add_hours, data=0.5),
+                make_chip("+1h", self._add_hours, data=1.0),
+                make_chip("+4h", self._add_hours, data=4.0),
+                make_chip("+8h", self._add_hours, data=8.0),
+                make_chip("リセット", self._reset_hours, data=0.0),
+            ],
+        )
+        self.hours_inputs_box = ft.Column(
+            visible=False,
+            spacing=8,
+            controls=[
+                ft.Row(spacing=10, controls=[self.hours_field, self.night_hours_field]),
+                hour_chips,
+            ],
+        )
+
+        # 休憩時間
+        self.break_field = ft.TextField(
+            label="休憩 (分)",
+            value="60",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+            width=105,
+            on_change=lambda _: self._recalculate_preview(),
+        )
+        break_row = ft.Row(
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                self.break_field,
+                ft.Row(
+                    wrap=True,
+                    spacing=6,
+                    expand=True,
+                    controls=[
+                        make_chip(f"{m}分", self._set_break_preset, data=m)
+                        for m in (0, 15, 30, 45, 60)
+                    ],
+                ),
+            ],
+        )
+
+        # プレビューカード
+        self.preview_gross_text = ft.Text(
+            "¥0", size=30, weight=ft.FontWeight.BOLD, color=ACCENT_TEAL
+        )
+        self.preview_net_text = ft.Text("", size=12, color=TEXT_MUTED)
+        self.preview_worked_text = ft.Text("-", size=14, weight=ft.FontWeight.BOLD)
+        self.preview_base_text = ft.Text("-", size=14, weight=ft.FontWeight.BOLD)
+        self.preview_bonus_text = ft.Text("-", size=14, weight=ft.FontWeight.BOLD)
+        self.preview_error_text = ft.Text("", size=12, color=ft.Colors.RED_300, visible=False)
+
+        preview_card = ft.Container(
+            bgcolor=BG_DARK,
+            border_radius=16,
+            padding=14,
+            border=ft.Border.all(1, ft.Colors.WHITE_12),
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text("今回の見込み支給額", size=12, color=TEXT_MUTED),
+                                    self.preview_gross_text,
+                                ],
+                            ),
+                            self.preview_net_text,
+                        ],
+                    ),
+                    self.preview_error_text,
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            make_stat_tile("実働時間", self.preview_worked_text),
+                            make_stat_tile("基本給", self.preview_base_text),
+                            make_stat_tile("残業/深夜手当", self.preview_bonus_text, ACCENT_ORANGE),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+        # シフト保存行
+        self.date_field = ft.TextField(
+            label="日付",
+            value=today_label(),
+            dense=True,
+            width=145,
+        )
+        self.note_field = ft.TextField(
+            label="メモ (例: 通常シフト)",
+            value="",
+            dense=True,
+            expand=True,
+        )
+        save_button = ft.Button(
+            content=ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=6,
+                controls=[
+                    ft.Icon(ft.Icons.ADD_TASK_ROUNDED, size=18),
+                    ft.Text("このシフトを記録する", size=14, weight=ft.FontWeight.BOLD),
+                ],
+            ),
+            bgcolor=ACCENT_ORANGE,
+            color=ft.Colors.WHITE,
+            height=46,
+            on_click=self._add_current_shift,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=14)),
+        )
+
+        return ft.Container(
+            content=ft.Column(
+                spacing=12,
+                controls=[
+                    ft.Row(spacing=8, controls=[self.mode_time_btn, self.mode_hours_btn]),
+                    ft.Row(spacing=10, controls=[self.wage_field, self.transport_field]),
+                    wage_presets,
+                    self.time_inputs_box,
+                    self.hours_inputs_box,
+                    break_row,
+                    preview_card,
+                    ft.Row(spacing=10, controls=[self.date_field, self.note_field]),
+                    save_button,
+                ],
+            )
+        )
+
+    def _build_calc_view(self) -> ft.Container:
+        self.calc_expr_text = ft.Text("", size=13, color=TEXT_MUTED)
+        self.calc_result_text = ft.Text(
+            "0",
+            size=38,
+            weight=ft.FontWeight.BOLD,
+            color=ft.Colors.WHITE,
+        )
+
+        display_box = ft.Container(
+            bgcolor=BG_DARK,
+            border_radius=16,
+            padding=16,
+            border=ft.Border.all(1, ft.Colors.WHITE_12),
+            content=ft.Column(
+                spacing=4,
+                horizontal_alignment=ft.CrossAxisAlignment.END,
+                controls=[
+                    ft.Row(alignment=ft.MainAxisAlignment.END, controls=[self.calc_expr_text]),
+                    ft.Row(alignment=ft.MainAxisAlignment.END, controls=[self.calc_result_text]),
+                ],
+            ),
+        )
+
+        salary_quick_bar = ft.Row(
+            wrap=True,
+            spacing=6,
+            controls=[
+                make_chip("×時給", self._on_calc_salary_action, data="mul_wage"),
+                make_chip("÷時給", self._on_calc_salary_action, data="div_wage"),
+                make_chip("×1.25割増", self._on_calc_salary_action, data="overtime"),
+                make_chip("+交通費", self._on_calc_salary_action, data="add_transport"),
+                make_chip("手取り目安", self._on_calc_salary_action, data="net_pay"),
+                make_chip("シフトへ反映", self._send_calc_to_shift, active=True),
+            ],
+        )
+
+        keypad_rows = [
+            [
+                ("AC", ft.Colors.BLUE_GREY_200, ft.Colors.BLACK, 1),
+                ("⌫", ft.Colors.BLUE_GREY_200, ft.Colors.BLACK, 1),
+                ("%", ft.Colors.BLUE_GREY_200, ft.Colors.BLACK, 1),
+                ("/", ACCENT_ORANGE, ft.Colors.WHITE, 1),
+            ],
+            [
+                ("7", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("8", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("9", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("*", ACCENT_ORANGE, ft.Colors.WHITE, 1),
+            ],
+            [
+                ("4", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("5", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("6", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("-", ACCENT_ORANGE, ft.Colors.WHITE, 1),
+            ],
+            [
+                ("1", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("2", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("3", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("+", ACCENT_ORANGE, ft.Colors.WHITE, 1),
+            ],
+            [
+                ("+/-", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("0", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                (".", ft.Colors.WHITE_24, ft.Colors.WHITE, 1),
+                ("=", ACCENT_TEAL, ft.Colors.BLACK, 1),
+            ],
+        ]
+
+        rows = [
+            ft.Row(
+                spacing=8,
+                controls=[
+                    CalcButton(
+                        label,
+                        self._on_calc_button_click,
+                        bgcolor=bg,
+                        color=fg,
+                        expand=exp,
+                    )
+                    for label, bg, fg, exp in row_spec
+                ],
+            )
+            for row_spec in keypad_rows
+        ]
+
+        return ft.Container(
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    display_box,
+                    ft.Text("給与クイック計算（設定時給・交通費を使用）", size=11, color=TEXT_MUTED),
+                    salary_quick_bar,
+                    *rows,
+                    ft.Text(
+                        "キーボード入力対応: 数字 / + - * / Enter(=) / Backspace / Esc(AC)",
+                        size=11,
+                        color=TEXT_MUTED,
+                    ),
+                ],
+            )
+        )
+
+    def _build_summary_view(self) -> ft.Container:
+        self.sum_gross_text = ft.Text("¥0", size=28, weight=ft.FontWeight.BOLD, color=ACCENT_TEAL)
+        self.sum_net_text = ft.Text("手取り目安 ¥0", size=13, color=TEXT_MUTED)
+        self.sum_days_text = ft.Text("0日", size=14, weight=ft.FontWeight.BOLD)
+        self.sum_hours_text = ft.Text("0分", size=14, weight=ft.FontWeight.BOLD)
+        self.sum_bonus_text = ft.Text("¥0", size=14, weight=ft.FontWeight.BOLD)
+        self.sum_transport_text = ft.Text("¥0", size=14, weight=ft.FontWeight.BOLD)
+
+        self.wall_label_text = ft.Text("", size=12, color=TEXT_MUTED)
+        self.wall_progress = ft.ProgressBar(
+            value=0.0,
+            bar_height=8,
+            color=ACCENT_TEAL,
+            bgcolor=PANEL_BG,
+            border_radius=ft.BorderRadius.all(6),
+        )
+
+        self.deduction_label = ft.Text(
+            f"控除目安率: {self.config.deduction_rate:.0f}%", size=12, color=ft.Colors.WHITE
+        )
+        self.deduction_slider = ft.Slider(
+            min=0,
+            max=30,
+            divisions=30,
+            value=self.config.deduction_rate,
+            active_color=ACCENT_ORANGE,
+            on_change=self._on_deduction_changed,
+        )
+
+        summary_card = ft.Container(
+            bgcolor=BG_DARK,
+            border_radius=16,
+            padding=14,
+            border=ft.Border.all(1, ft.Colors.WHITE_12),
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text("月間支給総額", size=12, color=TEXT_MUTED),
+                                    self.sum_gross_text,
+                                ],
+                            ),
+                            self.sum_net_text,
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            make_stat_tile("出勤日数", self.sum_days_text),
+                            make_stat_tile("総実働", self.sum_hours_text),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            make_stat_tile("割増手当計", self.sum_bonus_text, ACCENT_ORANGE),
+                            make_stat_tile("交通費計", self.sum_transport_text),
+                        ],
+                    ),
+                    ft.Column(spacing=4, controls=[self.wall_label_text, self.wall_progress]),
+                    ft.Column(spacing=0, controls=[self.deduction_label, self.deduction_slider]),
+                ],
+            ),
+        )
+
+        self.shift_list_column = ft.Column(spacing=8)
+
+        actions_row = ft.Row(
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            controls=[
+                ft.OutlinedButton(
+                    content="CSVをコピー",
+                    icon=ft.Icons.COPY_ALL_ROUNDED,
+                    on_click=self._copy_csv,
+                ),
+                ft.TextButton(
+                    content="すべて削除",
+                    on_click=self._clear_all_shifts,
+                ),
+            ],
+        )
+
+        return ft.Container(
+            content=ft.Column(
+                spacing=12,
+                controls=[
+                    summary_card,
+                    actions_row,
+                    self.shift_list_column,
+                ],
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # イベントハンドラ（タブ & シフト入力）
+    # ------------------------------------------------------------------
+    def _on_tab_change(self, e) -> None:
+        idx = self.tabs.selected_index
+        self.shift_view.visible = idx == 0
+        self.calc_view.visible = idx == 1
+        self.summary_view.visible = idx == 2
+        self.update()
+
+    def _set_input_mode(self, e) -> None:
+        self.input_mode = e.control.data
+        is_time = self.input_mode == "time"
+        self.mode_time_btn.bgcolor = ACCENT_ORANGE if is_time else PANEL_BG
+        self.mode_hours_btn.bgcolor = PANEL_BG if is_time else ACCENT_ORANGE
+        self.time_inputs_box.visible = is_time
+        self.hours_inputs_box.visible = not is_time
+        self._recalculate_preview()
+
+    def _set_wage_preset(self, e) -> None:
+        wage = int(e.control.data)
+        self.wage_field.value = str(wage)
+        self._recalculate_preview()
+
+    def _set_shift_preset(self, e) -> None:
+        start_t, end_t, brk = e.control.data
+        self.start_field.value = start_t
+        self.end_field.value = end_t
+        self.break_field.value = str(brk)
+        self._recalculate_preview()
+
+    def _set_break_preset(self, e) -> None:
+        self.break_field.value = str(int(e.control.data))
+        self._recalculate_preview()
+
+    def _add_hours(self, e) -> None:
+        current = self._parse_float(self.hours_field.value, 0.0)
+        self.hours_field.value = f"{current + float(e.control.data):g}"
+        self._recalculate_preview()
+
+    def _reset_hours(self, _) -> None:
+        self.hours_field.value = "0"
+        self.night_hours_field.value = "0"
+        self.break_field.value = "0"
+        self._recalculate_preview()
+
+    def _parse_int(self, text: str | None, default: int = 0) -> int:
+        try:
+            return max(0, int(float((text or "").strip())))
+        except ValueError:
+            return default
+
+    def _parse_float(self, text: str | None, default: float = 0.0) -> float:
+        try:
+            return max(0.0, float((text or "").strip()))
+        except ValueError:
+            return default
+
+    def _recalculate_preview(self, update_ui: bool = True) -> None:
+        wage = self._parse_int(self.wage_field.value, self.config.hourly_wage)
+        transport = self._parse_int(self.transport_field.value, 0)
+        brk = self._parse_int(self.break_field.value, 0)
+
+        if wage > 0:
+            self.config.hourly_wage = wage
+            self.header_wage_badge.content.value = f"標準時給 {format_yen(wage)}"
+        self.config.default_transport = transport
+
+        try:
+            if self.input_mode == "time":
+                calc = calculate_shift_from_times(
+                    self.start_field.value or "",
+                    self.end_field.value or "",
+                    break_minutes=brk,
+                    hourly_wage=wage,
+                    transport_pay=transport,
+                    config=self.config,
+                )
+            else:
+                hours = self._parse_float(self.hours_field.value, 0.0)
+                night_h = self._parse_float(self.night_hours_field.value, 0.0)
+                calc = calculate_shift_from_hours(
+                    hours,
+                    break_minutes=brk,
+                    night_hours=night_h,
+                    hourly_wage=wage,
+                    transport_pay=transport,
+                    config=self.config,
+                )
+            self.latest_calc = calc
+            self.preview_error_text.visible = False
+            self.preview_gross_text.value = format_yen(calc.gross_pay)
+            if self.config.deduction_rate > 0:
+                self.preview_net_text.value = (
+                    f"手取り目安 {format_yen(calc.net_pay)} (-{self.config.deduction_rate:.0f}%)"
+                )
+            else:
+                self.preview_net_text.value = f"交通費 {format_yen(calc.transport_pay)} 込"
+            self.preview_worked_text.value = format_minutes_hm(calc.worked_minutes)
+            self.preview_base_text.value = format_yen(calc.base_pay)
+            self.preview_bonus_text.value = format_yen(calc.overtime_bonus + calc.night_bonus)
+        except ValueError as err:
+            self.latest_calc = None
+            self.preview_error_text.value = str(err)
+            self.preview_error_text.visible = True
+            self.preview_gross_text.value = "¥0"
+            self.preview_net_text.value = ""
+            self.preview_worked_text.value = "-"
+            self.preview_base_text.value = "-"
+            self.preview_bonus_text.value = "-"
+
+        if update_ui:
+            self.update()
+
+    def _add_current_shift(self, _) -> None:
+        if self.latest_calc is None or self.latest_calc.worked_minutes <= 0:
+            self.show_toast("実働時間が0分より大きいシフトを入力してください。")
+            return
+
+        if self.input_mode == "time":
+            start_t = (self.start_field.value or "").strip()
+            end_t = (self.end_field.value or "").strip()
+        else:
+            start_t = f"{self._parse_float(self.hours_field.value):g}h入力"
+            end_t = ""
+
+        record = ShiftRecord.from_calculation(
+            self.latest_calc,
+            date_label=(self.date_field.value or "").strip() or today_label(),
+            note=(self.note_field.value or "").strip(),
+            start_time=start_t,
+            end_time=end_t,
+            hourly_wage=self.config.hourly_wage,
+        )
+        self.shifts.insert(0, record)
+        self._save_state()
+        self._refresh_summary(update_ui=False)
+        self.show_toast(f"シフトを記録しました（{format_yen(record.gross_pay)}）")
+        self.update()
+
+    # ------------------------------------------------------------------
+    # イベントハンドラ（電卓タブ）
+    # ------------------------------------------------------------------
+    def _refresh_calc_display(self, update_ui: bool = True) -> None:
+        val = self.calc_engine.display
+        self.calc_result_text.value = val
+        self.calc_expr_text.value = self.calc_engine.expression
+        if len(val) > 13:
+            self.calc_result_text.size = 24
+        elif len(val) > 9:
+            self.calc_result_text.size = 30
+        else:
+            self.calc_result_text.size = 38
+        if update_ui:
+            self.update()
+
+    def _on_calc_button_click(self, e) -> None:
+        self.calc_engine.press(str(e.control.data))
+        self._refresh_calc_display()
+
+    def _on_calc_salary_action(self, e) -> None:
+        action = str(e.control.data)
+        self.calc_engine.apply_salary_action(
+            action,
+            hourly_wage=self.config.hourly_wage,
+            transport=self.config.default_transport,
+            deduction_rate=self.config.deduction_rate or 10.0,
+        )
+        self._refresh_calc_display()
+
+    def _send_calc_to_shift(self, _) -> None:
+        val = self._parse_float(self.calc_engine.display, 0.0)
+        if val <= 0:
+            self.show_toast("0より大きい時間数を電卓で入力してください。")
+            return
+        if val > 24:
+            self.show_toast("時間数モードは24時間以下で入力してください。")
+            return
+        self.input_mode = "hours"
+        self.mode_time_btn.bgcolor = PANEL_BG
+        self.mode_hours_btn.bgcolor = ACCENT_ORANGE
+        self.time_inputs_box.visible = False
+        self.hours_inputs_box.visible = True
+        self.hours_field.value = f"{val:g}"
+        self.break_field.value = "0"
+        self.tabs.selected_index = 0
+        self.shift_view.visible = True
+        self.calc_view.visible = False
+        self.summary_view.visible = False
+        self._recalculate_preview(update_ui=False)
+        self.show_toast(f"{val:g}時間をかんたん給料タブへ反映しました。")
+        self.update()
+
+    def handle_keyboard_event(self, e: ft.KeyboardEvent) -> None:
+        if self.tabs.selected_index != 1:
+            return
+        key = e.key
+        key_map = {
+            "Enter": "=",
+            "Numpad Enter": "=",
+            "Backspace": "⌫",
+            "Escape": "AC",
+            "Delete": "AC",
+            "Numpad Add": "+",
+            "Numpad Subtract": "-",
+            "Numpad Multiply": "*",
+            "Numpad Divide": "/",
+            "Numpad Decimal": ".",
+        }
+        mapped = key_map.get(key)
+        if mapped is None and key in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "+", "-", "*", "/", "=", "%"):
+            mapped = key
+        if mapped is not None:
+            self.calc_engine.press(mapped)
+            self._refresh_calc_display()
+
+    # ------------------------------------------------------------------
+    # イベントハンドラ（月間まとめタブ）
+    # ------------------------------------------------------------------
+    def _on_deduction_changed(self, e) -> None:
+        self.config.deduction_rate = round(float(e.control.value))
+        self._save_state()
+        self._recalculate_preview(update_ui=False)
+        self._refresh_summary()
+
+    def _delete_shift(self, shift_id: str) -> None:
+        self.shifts = [s for s in self.shifts if s.id != shift_id]
+        self._save_state()
+        self._refresh_summary()
+
+    def _clear_all_shifts(self, _) -> None:
+        if not self.shifts:
+            return
+        self.shifts.clear()
+        self._save_state()
+        self._refresh_summary()
+        self.show_toast("すべてのシフト記録を削除しました。")
+
+    async def _copy_csv(self, _) -> None:
+        if not self.shifts:
+            self.show_toast("コピーするシフトがありません。")
+            return
+        lines = ["日付,メモ,勤務,休憩(分),時給,実働(分),基本給,割増手当,交通費,総支給額"]
+        for s in self.shifts:
+            span = f"{s.start_time}-{s.end_time}" if s.end_time else s.start_time
+            lines.append(
+                f"{s.date_label},{s.note},{span},{s.break_minutes},{s.hourly_wage},"
+                f"{s.worked_minutes},{s.base_pay},{s.overtime_bonus + s.night_bonus},"
+                f"{s.transport_pay},{s.gross_pay}"
+            )
+        await ft.Clipboard().set("\n".join(lines))
+        self.show_toast("シフト一覧をCSV形式でコピーしました。")
+
+    def _refresh_summary(self, update_ui: bool = True) -> None:
+        summary = summarize_shifts(self.shifts, deduction_rate=self.config.deduction_rate)
+        self.tab_summary_tab.label = f"月間まとめ ({summary.shift_count})"
+        self.sum_gross_text.value = format_yen(summary.total_gross_pay)
+        self.sum_net_text.value = (
+            f"手取り目安 {format_yen(summary.estimated_net_pay)} "
+            f"(控除 {format_yen(summary.estimated_deduction)})"
+        )
+        self.sum_days_text.value = f"{summary.shift_count}日"
+        self.sum_hours_text.value = format_minutes_hm(summary.total_worked_minutes)
+        self.sum_bonus_text.value = format_yen(summary.total_bonus_pay)
+        self.sum_transport_text.value = format_yen(summary.total_transport_pay)
+        self.deduction_label.value = f"控除目安率: {self.config.deduction_rate:.0f}%"
+
+        # 年収103万円の壁（月平均約85,833円）に対する進捗目安
+        monthly_103_limit = 85833
+        ratio = min(summary.total_gross_pay / monthly_103_limit, 1.0)
+        self.wall_progress.value = ratio
+        self.wall_progress.color = (
+            ft.Colors.RED_400
+            if summary.total_gross_pay >= monthly_103_limit
+            else ACCENT_TEAL
+        )
+        self.wall_label_text.value = (
+            f"月8.58万円(年収103万円ペース)目安: {ratio * 100:.0f}% "
+            f"({format_yen(summary.total_gross_pay)} / ¥85,833)"
+        )
+
+        self.shift_list_column.controls.clear()
+        if not self.shifts:
+            self.shift_list_column.controls.append(
+                ft.Container(
+                    bgcolor=PANEL_BG,
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Text(
+                        "まだシフトが記録されていません。「かんたん給料」タブから追加できます。",
+                        size=13,
+                        color=TEXT_MUTED,
+                    ),
+                )
+            )
+        else:
+            for s in self.shifts:
+                time_info = f"{s.start_time}〜{s.end_time}" if s.end_time else s.start_time
+                sub_parts = [
+                    time_info,
+                    format_minutes_hm(s.worked_minutes),
+                    f"時給{format_yen(s.hourly_wage)}",
+                ]
+                if s.overtime_bonus + s.night_bonus > 0:
+                    sub_parts.append(f"割増+{format_yen(s.overtime_bonus + s.night_bonus)}")
+                if s.transport_pay > 0:
+                    sub_parts.append(f"交通費{format_yen(s.transport_pay)}")
+
+                title = s.date_label if not s.note else f"{s.date_label}・{s.note}"
+                self.shift_list_column.controls.append(
+                    ft.Container(
+                        bgcolor=PANEL_BG,
+                        border_radius=12,
+                        padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Column(
+                                    spacing=2,
+                                    expand=True,
+                                    controls=[
+                                        ft.Text(
+                                            title,
+                                            size=13,
+                                            weight=ft.FontWeight.W_600,
+                                            color=ft.Colors.WHITE,
+                                        ),
+                                        ft.Text(
+                                            " / ".join(sub_parts),
+                                            size=11,
+                                            color=TEXT_MUTED,
+                                        ),
+                                    ],
+                                ),
+                                ft.Row(
+                                    spacing=4,
+                                    controls=[
+                                        ft.Text(
+                                            format_yen(s.gross_pay),
+                                            size=15,
+                                            weight=ft.FontWeight.BOLD,
+                                            color=ACCENT_TEAL,
+                                        ),
+                                        ft.IconButton(
+                                            icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+                                            icon_color=ft.Colors.RED_300,
+                                            icon_size=20,
+                                            tooltip="削除",
+                                            on_click=lambda _, sid=s.id: self._delete_shift(sid),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+        if update_ui:
+            self.update()
+
+
+def main(page: ft.Page) -> None:
+    page.title = "給料かんたん電卓 - kklab-app3"
+    page.theme_mode = ft.ThemeMode.DARK
+    page.bgcolor = "#090B10"
+    page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
+    page.scroll = ft.ScrollMode.ADAPTIVE
+    page.padding = 16
+
+    app = SalaryCalculatorApp(page)
+    page.on_keyboard_event = app.handle_keyboard_event
+    page.add(ft.SafeArea(content=app))
+
+
+if __name__ == "__main__":
+    ft.run(main)

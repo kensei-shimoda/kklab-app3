@@ -1,0 +1,162 @@
+import pytest
+
+from salary_logic import (
+    CalculatorEngine,
+    SalaryConfig,
+    ShiftRecord,
+    ShiftStore,
+    calculate_shift_from_hours,
+    calculate_shift_from_times,
+    format_minutes_hm,
+    format_yen,
+    summarize_shifts,
+)
+
+
+def test_regular_shift_from_times():
+    cfg = SalaryConfig(hourly_wage=1200, default_transport=500)
+    res = calculate_shift_from_times("09:00", "18:00", break_minutes=60, config=cfg)
+
+    assert res.total_span_minutes == 540
+    assert res.worked_minutes == 480
+    assert res.overtime_minutes == 0
+    assert res.night_minutes == 0
+    assert res.base_pay == 9600
+    assert res.overtime_bonus == 0
+    assert res.night_bonus == 0
+    assert res.transport_pay == 500
+    assert res.gross_pay == 10100
+
+
+def test_overtime_and_night_shift_crossover():
+    # 14:00 - 24:00 (10h span), 60m break -> 9h worked (540m)
+    # Day part: 14:00-22:00 (8h) minus 60m break = 7h day worked
+    # Night part: 22:00-24:00 (2h = 120m night worked)
+    # Last 1h (60m) is overtime AND falls inside 22:00-24:00
+    cfg = SalaryConfig(hourly_wage=1200, default_transport=0)
+    res = calculate_shift_from_times("14:00", "00:00", break_minutes=60, config=cfg)
+
+    assert res.worked_minutes == 540
+    assert res.overtime_minutes == 60
+    assert res.night_minutes == 120
+    assert res.night_overtime_minutes == 60
+    assert res.base_pay == 10800  # 9h * 1200
+    assert res.overtime_bonus == 300  # 1h * 1200 * 0.25
+    assert res.night_bonus == 600  # 2h * 1200 * 0.25
+    assert res.gross_pay == 11700
+
+
+def test_overnight_shift_after_midnight():
+    # 22:00 - 05:00 (7h span), 60m break -> 6h night worked
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=400)
+    res = calculate_shift_from_times("22:00", "05:00", break_minutes=60, config=cfg)
+
+    assert res.worked_minutes == 360
+    assert res.night_minutes == 360
+    assert res.overtime_minutes == 0
+    assert res.base_pay == 6000
+    assert res.night_bonus == 1500
+    assert res.gross_pay == 7900
+
+
+def test_invalid_shift_inputs_raise():
+    with pytest.raises(ValueError):
+        calculate_shift_from_times("09:00", "10:00", break_minutes=90)
+    with pytest.raises(ValueError):
+        calculate_shift_from_times("99:00", "10:00")
+
+
+def test_calculate_shift_from_hours_with_deduction():
+    cfg = SalaryConfig(hourly_wage=1500, default_transport=600, deduction_rate=10.0)
+    res = calculate_shift_from_hours(
+        9.5, break_minutes=30, night_hours=1.0, config=cfg
+    )
+    # 9.5h - 0.5h = 9.0h worked -> 1.0h overtime, 1.0h night
+    assert res.worked_minutes == 540
+    assert res.overtime_minutes == 60
+    assert res.night_minutes == 60
+    assert res.base_pay == 13500
+    assert res.overtime_bonus == 375
+    assert res.night_bonus == 375
+    assert res.transport_pay == 600
+    assert res.gross_pay == 14850
+    # 10% of taxable (13500 + 375 + 375 = 14250) = 1425
+    assert res.estimated_deduction == 1425
+    assert res.net_pay == 14850 - 1425
+
+
+def test_monthly_summary_and_store_roundtrip(tmp_path):
+    cfg = SalaryConfig(hourly_wage=1300, default_transport=500, deduction_rate=5.0)
+    c1 = calculate_shift_from_times("09:00", "17:00", break_minutes=45, config=cfg)
+    c2 = calculate_shift_from_times("17:00", "23:00", break_minutes=0, config=cfg)
+
+    r1 = ShiftRecord.from_calculation(
+        c1,
+        date_label="12/01 (火)",
+        note="早番",
+        start_time="09:00",
+        end_time="17:00",
+        hourly_wage=cfg.hourly_wage,
+    )
+    r2 = ShiftRecord.from_calculation(
+        c2,
+        date_label="12/02 (水)",
+        note="遅番",
+        start_time="17:00",
+        end_time="23:00",
+        hourly_wage=cfg.hourly_wage,
+    )
+
+    store = ShiftStore(tmp_path / "shifts.json")
+    store.save(cfg, [r1, r2])
+    loaded_cfg, loaded_records = store.load()
+
+    assert loaded_cfg.hourly_wage == 1300
+    assert len(loaded_records) == 2
+
+    summary = summarize_shifts(loaded_records, deduction_rate=loaded_cfg.deduction_rate)
+    assert summary.shift_count == 2
+    assert summary.total_worked_minutes == c1.worked_minutes + c2.worked_minutes
+    assert summary.total_gross_pay == r1.gross_pay + r2.gross_pay
+    assert summary.estimated_net_pay == summary.total_gross_pay - summary.estimated_deduction
+
+
+def test_calculator_engine_fixes_and_salary_actions():
+    calc = CalculatorEngine()
+    # Prevent multiple decimals and floating point artifacts
+    for ch in ["0", ".", ".", "1", "+", "0", ".", "2", "="]:
+        calc.press(ch)
+    assert calc.display == "0.3"
+
+    # Repeat equals
+    assert calc.press("=") == "0.5"
+
+    # Backspace and sign toggle
+    calc.press("AC")
+    for ch in ["1", "2", "3", "⌫"]:
+        calc.press(ch)
+    assert calc.display == "12"
+    assert calc.press("+/-") == "-12"
+
+    # Zero division and recovery
+    calc.press("/")
+    calc.press("0")
+    assert calc.press("=") == "Error"
+    assert calc.press("5") == "5"
+
+    # Salary quick actions: 6.5h * ¥1200 + ¥500 transport
+    calc.press("AC")
+    for ch in ["6", ".", "5"]:
+        calc.press(ch)
+    assert calc.apply_salary_action("mul_wage", hourly_wage=1200) == "7800"
+    assert calc.apply_salary_action("add_transport", transport=500) == "8300"
+    assert calc.apply_salary_action("overtime") == "10375"
+    assert calc.apply_salary_action("net_pay", deduction_rate=10.0) == "9338"
+
+
+def test_formatters():
+    assert format_minutes_hm(90) == "1時間30分"
+    assert format_minutes_hm(120) == "2時間"
+    assert format_minutes_hm(45) == "45分"
+    assert format_yen(12345) == "¥12,345"
+    assert format_yen(-500) == "-¥500"
