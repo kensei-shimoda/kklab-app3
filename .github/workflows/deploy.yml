@@ -1,0 +1,73 @@
+name: Deploy Web App to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run tests
+        run: uv run --no-sync pytest -v
+
+      - name: Install flet-web and build static web app
+        run: |
+          FLET_VER=$(.venv/bin/python -c "import flet.version; print(flet.version.flet_version)")
+          uv pip install "flet-web==${FLET_VER}"
+          .venv/bin/flet publish . \
+            --distpath dist \
+            --base-url "/${{ github.event.repository.name }}/" \
+            --app-name "給料かんたん電卓" \
+            --app-short-name "給料電卓" \
+            --app-description "Flet製の給料計算＆高機能電卓アプリ" \
+            --route-url-strategy hash \
+            --pwa-background-color "#090B10" \
+            --pwa-theme-color "#0F1218"
+          touch dist/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

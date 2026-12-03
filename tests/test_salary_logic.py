@@ -7,8 +7,10 @@ from salary_logic import (
     ShiftStore,
     calculate_shift_from_hours,
     calculate_shift_from_times,
+    deserialize_app_state,
     format_minutes_hm,
     format_yen,
+    serialize_app_state,
     summarize_shifts,
 )
 
@@ -160,3 +162,28 @@ def test_formatters():
     assert format_minutes_hm(45) == "45分"
     assert format_yen(12345) == "¥12,345"
     assert format_yen(-500) == "-¥500"
+
+
+def test_app_state_serialization_roundtrip_and_invalid_json():
+    cfg = SalaryConfig(hourly_wage=1450, default_transport=620, deduction_rate=10.0)
+    calc = calculate_shift_from_times("09:00", "17:00", break_minutes=45, config=cfg)
+    record = ShiftRecord.from_calculation(
+        calc,
+        date_label="12/03 (木)",
+        note="テスト",
+        start_time="09:00",
+        end_time="17:00",
+        hourly_wage=cfg.hourly_wage,
+    )
+
+    raw = serialize_app_state(cfg, [record])
+    loaded_cfg, loaded_shifts = deserialize_app_state(raw)
+    assert loaded_cfg.hourly_wage == 1450
+    assert loaded_cfg.default_transport == 620
+    assert loaded_cfg.deduction_rate == 10.0
+    assert len(loaded_shifts) == 1
+    assert loaded_shifts[0].note == "テスト"
+
+    fallback_cfg, fallback_shifts = deserialize_app_state("{invalid json")
+    assert fallback_cfg == SalaryConfig()
+    assert fallback_shifts == []

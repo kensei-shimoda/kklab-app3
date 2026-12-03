@@ -2,6 +2,14 @@
 
 Flet 公式の Calculator サンプル（`studio.flet.dev/gallery/example/apps/calculator`）をベースに、**アルバイト・パート等の給料計算とシフト集計をかんたんに行えるように改良した Flet アプリ**です。
 
+## Web アプリにアクセス（GitHub Pages）
+
+ブラウザからそのまま利用できます（シフト記録や設定はブラウザのストレージに自動保存されます）。
+
+- **公開URL**: https://kensei-shimoda.github.io/kklab-app3/
+
+`main` ブランチへのプッシュ時に GitHub Actions（[deploy.yml](.github/workflows/deploy.yml)）が `flet publish` で静的Webアプリをビルドし、GitHub Pages へ自動デプロイします。
+
 ## 主な改良点
 
 1. **かんたん給料計算タブ**

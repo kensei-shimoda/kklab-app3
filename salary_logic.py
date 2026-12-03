@@ -371,6 +371,53 @@ def summarize_shifts(
     )
 
 
+def serialize_app_state(config: SalaryConfig, shifts: list[ShiftRecord]) -> str:
+    """設定とシフト一覧を JSON 文字列へシリアライズする。"""
+    payload = {
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "config": asdict(config),
+        "shifts": [asdict(s) for s in shifts],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def deserialize_app_state(raw_text: str) -> tuple[SalaryConfig, list[ShiftRecord]]:
+    """JSON 文字列から設定とシフト一覧を復元する。"""
+    try:
+        raw = json.loads(raw_text)
+    except (TypeError, json.JSONDecodeError):
+        return SalaryConfig(), []
+
+    if not isinstance(raw, dict):
+        return SalaryConfig(), []
+
+    cfg_raw = raw.get("config", {})
+    if not isinstance(cfg_raw, dict):
+        cfg_raw = {}
+
+    config = SalaryConfig(
+        hourly_wage=int(cfg_raw.get("hourly_wage", 1200)),
+        overtime_threshold_minutes=int(cfg_raw.get("overtime_threshold_minutes", 480)),
+        overtime_rate=float(cfg_raw.get("overtime_rate", 1.25)),
+        night_rate_bonus=float(cfg_raw.get("night_rate_bonus", 0.25)),
+        night_start_hour=int(cfg_raw.get("night_start_hour", 22)),
+        night_end_hour=int(cfg_raw.get("night_end_hour", 5)),
+        default_transport=int(cfg_raw.get("default_transport", 500)),
+        deduction_rate=float(cfg_raw.get("deduction_rate", 0.0)),
+        rounding_mode=cfg_raw.get("rounding_mode", "floor"),
+    )
+
+    records: list[ShiftRecord] = []
+    for item in raw.get("shifts", []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            records.append(ShiftRecord(**item))
+        except TypeError:
+            continue
+    return config, records
+
+
 class ShiftStore:
     """シフト記録と設定を JSON ファイルへ永続化するストア。"""
 
@@ -381,40 +428,15 @@ class ShiftStore:
         if not self.path.exists():
             return SalaryConfig(), []
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw_text = self.path.read_text(encoding="utf-8")
+        except OSError:
             return SalaryConfig(), []
-
-        cfg_raw = raw.get("config", {})
-        config = SalaryConfig(
-            hourly_wage=int(cfg_raw.get("hourly_wage", 1200)),
-            overtime_threshold_minutes=int(cfg_raw.get("overtime_threshold_minutes", 480)),
-            overtime_rate=float(cfg_raw.get("overtime_rate", 1.25)),
-            night_rate_bonus=float(cfg_raw.get("night_rate_bonus", 0.25)),
-            night_start_hour=int(cfg_raw.get("night_start_hour", 22)),
-            night_end_hour=int(cfg_raw.get("night_end_hour", 5)),
-            default_transport=int(cfg_raw.get("default_transport", 500)),
-            deduction_rate=float(cfg_raw.get("deduction_rate", 0.0)),
-            rounding_mode=cfg_raw.get("rounding_mode", "floor"),
-        )
-
-        records: list[ShiftRecord] = []
-        for item in raw.get("shifts", []):
-            try:
-                records.append(ShiftRecord(**item))
-            except TypeError:
-                continue
-        return config, records
+        return deserialize_app_state(raw_text)
 
     def save(self, config: SalaryConfig, shifts: list[ShiftRecord]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "config": asdict(config),
-            "shifts": [asdict(s) for s in shifts],
-        }
         self.path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            serialize_app_state(config, shifts),
             encoding="utf-8",
         )
 

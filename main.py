@@ -12,10 +12,14 @@ from salary_logic import (
     ShiftStore,
     calculate_shift_from_hours,
     calculate_shift_from_times,
+    deserialize_app_state,
     format_minutes_hm,
     format_yen,
+    serialize_app_state,
     summarize_shifts,
 )
+
+WEB_STORAGE_KEY = "kklab_app3_state_v1"
 
 WEEKDAYS_JA = ["月", "火", "水", "木", "金", "土", "日"]
 
@@ -100,8 +104,12 @@ class SalaryCalculatorApp(ft.Container):
     def __init__(self, page: ft.Page, store: ShiftStore | None = None) -> None:
         super().__init__()
         self.app_page = page
+        self.uses_web_storage = store is None and bool(getattr(page, "web", False))
         self.store = store or ShiftStore()
-        self.config, self.shifts = self.store.load()
+        if self.uses_web_storage:
+            self.config, self.shifts = SalaryConfig(), []
+        else:
+            self.config, self.shifts = self.store.load()
         self.calc_engine = CalculatorEngine()
         self.input_mode: str = "time"  # "time" | "hours"
         self.latest_calc: ShiftCalculation | None = None
@@ -122,7 +130,34 @@ class SalaryCalculatorApp(ft.Container):
         )
 
     def _save_state(self) -> None:
+        if self.uses_web_storage:
+            payload = serialize_app_state(self.config, self.shifts)
+            self.app_page.run_task(self._save_to_web_storage, payload)
+            return
         self.store.save(self.config, self.shifts)
+
+    async def _save_to_web_storage(self, payload: str) -> None:
+        try:
+            await ft.SharedPreferences().set(WEB_STORAGE_KEY, payload)
+        except Exception:
+            pass
+
+    async def load_from_web_storage(self) -> None:
+        if not self.uses_web_storage:
+            return
+        try:
+            raw = await ft.SharedPreferences().get(WEB_STORAGE_KEY)
+        except Exception:
+            return
+        if not isinstance(raw, str) or not raw:
+            return
+        self.config, self.shifts = deserialize_app_state(raw)
+        self.wage_field.value = str(self.config.hourly_wage)
+        self.transport_field.value = str(self.config.default_transport)
+        self.deduction_slider.value = self.config.deduction_rate
+        self._recalculate_preview(update_ui=False)
+        self._refresh_summary(update_ui=False)
+        self.update()
 
     # ------------------------------------------------------------------
     # UI 構築
@@ -1001,6 +1036,8 @@ def main(page: ft.Page) -> None:
     app = SalaryCalculatorApp(page)
     page.on_keyboard_event = app.handle_keyboard_event
     page.add(ft.SafeArea(content=app))
+    if app.uses_web_storage:
+        page.run_task(app.load_from_web_storage)
 
 
 if __name__ == "__main__":

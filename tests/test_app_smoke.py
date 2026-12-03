@@ -1,17 +1,23 @@
+import asyncio
 from types import SimpleNamespace
 
 import flet as ft
 
-from main import SalaryCalculatorApp
-from salary_logic import ShiftStore
+from main import SalaryCalculatorApp, WEB_STORAGE_KEY
+from salary_logic import SalaryConfig, ShiftStore, serialize_app_state
 
 
 class DummyPage:
-    def __init__(self) -> None:
+    def __init__(self, *, web: bool = False) -> None:
+        self.web = web
         self.dialogs: list[object] = []
+        self.tasks: list[tuple[object, tuple[object, ...]]] = []
 
     def show_dialog(self, dialog) -> None:
         self.dialogs.append(dialog)
+
+    def run_task(self, handler, *args) -> None:
+        self.tasks.append((handler, args))
 
 
 def test_app_instantiation_and_interactions(tmp_path, monkeypatch):
@@ -57,3 +63,39 @@ def test_main_entry_point_signature():
     sig = inspect.signature(app_main.main)
     assert "page" in sig.parameters
     assert hasattr(ft, "run")
+
+
+def test_web_storage_save_and_load(monkeypatch):
+    storage: dict[str, str] = {}
+
+    class FakePrefs:
+        async def get(self, key: str):
+            return storage.get(key)
+
+        async def set(self, key: str, value: str) -> bool:
+            storage[key] = value
+            return True
+
+    monkeypatch.setattr(ft, "SharedPreferences", FakePrefs)
+
+    # Pre-seed browser storage
+    storage[WEB_STORAGE_KEY] = serialize_app_state(
+        SalaryConfig(hourly_wage=1500, default_transport=700, deduction_rate=5.0),
+        [],
+    )
+
+    page = DummyPage(web=True)
+    app = SalaryCalculatorApp(page)  # type: ignore[arg-type]
+    monkeypatch.setattr(app, "update", lambda: None)
+
+    assert app.uses_web_storage is True
+    asyncio.run(app.load_from_web_storage())
+    assert app.config.hourly_wage == 1500
+    assert app.wage_field.value == "1500"
+    assert app.transport_field.value == "700"
+
+    app._add_current_shift(None)
+    assert len(page.tasks) == 1
+    handler, args = page.tasks[0]
+    asyncio.run(handler(*args))
+    assert "1500" in storage[WEB_STORAGE_KEY]
