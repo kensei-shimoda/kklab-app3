@@ -16,6 +16,10 @@ class DummyPage:
     def show_dialog(self, dialog) -> None:
         self.dialogs.append(dialog)
 
+    def pop_dialog(self) -> None:
+        if self.dialogs:
+            self.dialogs.pop()
+
     def run_task(self, handler, *args) -> None:
         self.tasks.append((handler, args))
 
@@ -54,6 +58,41 @@ def test_app_instantiation_and_interactions(tmp_path, monkeypatch):
     shift_id = app.shifts[0].id
     app._delete_shift(shift_id)
     assert len(app.shifts) == 0
+
+
+def test_app_can_add_and_switch_workplaces(tmp_path, monkeypatch):
+    page = DummyPage()
+    store = ShiftStore(tmp_path / "shifts.json")
+    app = SalaryCalculatorApp(page, store=store)  # type: ignore[arg-type]
+    monkeypatch.setattr(app, "update", lambda: None)
+
+    cafe = app.add_workplace("カフェ", 1500, 300)
+    assert len(app.config.workplaces) == 2
+    assert app.config.active_workplace_id == cafe.id
+    assert app.wage_field.value == "1500"
+    assert app.transport_field.value == "300"
+    assert any(
+        "カフェ" in chip.content.value for chip in app.workplace_chips_row.controls
+    )
+    assert any(
+        "カフェ" in chip.content.value for chip in app.calc_workplace_chips_row.controls
+    )
+
+    app._add_current_shift(None)
+    assert len(app.shifts) == 1
+    assert app.shifts[0].workplace_id == cafe.id
+    assert app.shifts[0].workplace_name == "カフェ"
+
+    main_wp = app.config.workplaces[0]
+    app.select_workplace(main_wp.id)
+    assert app.config.active_workplace_id == main_wp.id
+    assert app.wage_field.value == str(main_wp.hourly_wage)
+    assert app.transport_field.value == str(main_wp.default_transport)
+
+    loaded_cfg, loaded_shifts = store.load()
+    assert len(loaded_cfg.workplaces) == 2
+    assert len(loaded_shifts) == 1
+    assert loaded_shifts[0].workplace_name == "カフェ"
 
 
 def test_main_entry_point_signature():

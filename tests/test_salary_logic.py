@@ -11,6 +11,7 @@ from salary_logic import (
     format_minutes_hm,
     format_yen,
     serialize_app_state,
+    summarize_by_workplace,
     summarize_shifts,
 )
 
@@ -187,3 +188,77 @@ def test_app_state_serialization_roundtrip_and_invalid_json():
     fallback_cfg, fallback_shifts = deserialize_app_state("{invalid json")
     assert fallback_cfg == SalaryConfig()
     assert fallback_shifts == []
+
+
+def test_workplace_add_update_select_and_remove():
+    cfg = SalaryConfig(hourly_wage=1200, default_transport=500)
+    assert len(cfg.workplaces) == 1
+
+    cafe = cfg.add_workplace("カフェ", 1500, 300)
+    assert cfg.active_workplace_id == cafe.id
+    assert cfg.get_active_workplace().name == "カフェ"
+    assert cfg.hourly_wage == 1500
+    assert cfg.default_transport == 300
+
+    cfg.update_workplace(cafe.id, name="カフェ駅前", hourly_wage=1600, default_transport=400)
+    updated = cfg.get_active_workplace()
+    assert updated.name == "カフェ駅前"
+    assert updated.hourly_wage == 1600
+    assert updated.default_transport == 400
+    assert cfg.hourly_wage == 1600
+    assert cfg.default_transport == 400
+
+    main_wp = cfg.workplaces[0]
+    cfg.set_active_workplace(main_wp.id)
+    assert cfg.get_active_workplace().id == main_wp.id
+    assert cfg.hourly_wage == main_wp.hourly_wage
+
+    cfg.remove_workplace(cafe.id)
+    assert len(cfg.workplaces) == 1
+    with pytest.raises(ValueError):
+        cfg.remove_workplace(main_wp.id)
+
+
+def test_workplaces_persist_and_summarize_by_workplace():
+    cfg = SalaryConfig(hourly_wage=1200, default_transport=500)
+    cafe = cfg.add_workplace("カフェ", 1500, 300)
+    main_wp = cfg.workplaces[0]
+
+    calc = calculate_shift_from_times("09:00", "17:00", break_minutes=60, config=cfg)
+    cafe_shift = ShiftRecord.from_calculation(
+        calc,
+        date_label="12/01 (火)",
+        note="",
+        start_time="09:00",
+        end_time="17:00",
+        hourly_wage=cfg.hourly_wage,
+        workplace_id=cafe.id,
+        workplace_name=cafe.name,
+    )
+    calc_main = calculate_shift_from_times(
+        "10:00", "15:00", break_minutes=0, hourly_wage=main_wp.hourly_wage, config=cfg
+    )
+    main_shift = ShiftRecord.from_calculation(
+        calc_main,
+        date_label="12/02 (水)",
+        note="",
+        start_time="10:00",
+        end_time="15:00",
+        hourly_wage=main_wp.hourly_wage,
+        workplace_id=main_wp.id,
+        workplace_name=main_wp.name,
+    )
+
+    loaded_cfg, loaded_shifts = deserialize_app_state(
+        serialize_app_state(cfg, [cafe_shift, main_shift])
+    )
+    assert len(loaded_cfg.workplaces) == 2
+    assert loaded_cfg.active_workplace_id == cafe.id
+    assert loaded_cfg.get_active_workplace().name == "カフェ"
+
+    summaries = summarize_by_workplace(loaded_shifts)
+    by_name = {s.workplace_name: s for s in summaries}
+    assert by_name["カフェ"].shift_count == 1
+    assert by_name["カフェ"].total_gross_pay == cafe_shift.gross_pay
+    assert by_name[main_wp.name].shift_count == 1
+    assert by_name[main_wp.name].total_gross_pay == main_shift.gross_pay

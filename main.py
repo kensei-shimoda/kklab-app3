@@ -10,12 +10,14 @@ from salary_logic import (
     ShiftCalculation,
     ShiftRecord,
     ShiftStore,
+    Workplace,
     calculate_shift_from_hours,
     calculate_shift_from_times,
     deserialize_app_state,
     format_minutes_hm,
     format_yen,
     serialize_app_state,
+    summarize_by_workplace,
     summarize_shifts,
 )
 
@@ -113,6 +115,7 @@ class SalaryCalculatorApp(ft.Container):
         self.calc_engine = CalculatorEngine()
         self.input_mode: str = "time"  # "time" | "hours"
         self.latest_calc: ShiftCalculation | None = None
+        self.selected_summary_workplace_id: str = "all"
 
         self.width = 480
         self.bgcolor = CARD_BG
@@ -120,6 +123,7 @@ class SalaryCalculatorApp(ft.Container):
         self.padding = 18
 
         self._build_controls()
+        self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
         self._refresh_calc_display(update_ui=False)
@@ -152,9 +156,11 @@ class SalaryCalculatorApp(ft.Container):
         if not isinstance(raw, str) or not raw:
             return
         self.config, self.shifts = deserialize_app_state(raw)
-        self.wage_field.value = str(self.config.hourly_wage)
-        self.transport_field.value = str(self.config.default_transport)
+        active_wp = self.config.get_active_workplace()
+        self.wage_field.value = str(active_wp.hourly_wage)
+        self.transport_field.value = str(active_wp.default_transport)
         self.deduction_slider.value = self.config.deduction_rate
+        self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
         self.update()
@@ -241,6 +247,52 @@ class SalaryCalculatorApp(ft.Container):
         )
 
     def _build_shift_view(self) -> ft.Container:
+        self.workplace_chips_row = ft.Row(wrap=True, spacing=6)
+        self.add_workplace_button = ft.OutlinedButton(
+            content="勤務先を追加",
+            icon=ft.Icons.ADD_ROUNDED,
+            on_click=self._open_add_workplace_dialog,
+            style=ft.ButtonStyle(
+                color=ACCENT_TEAL,
+                side=ft.BorderSide(1, ACCENT_TEAL),
+                shape=ft.RoundedRectangleBorder(radius=10),
+                padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+            ),
+        )
+        self.edit_workplace_button = ft.IconButton(
+            icon=ft.Icons.EDIT_OUTLINED,
+            icon_size=18,
+            icon_color=TEXT_MUTED,
+            tooltip="選択中の勤務先を編集・削除",
+            on_click=self._open_edit_workplace_dialog,
+        )
+        workplace_card = ft.Container(
+            bgcolor=PANEL_BG,
+            border_radius=12,
+            padding=10,
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text("勤務先（掛け持ち切替）", size=12, color=TEXT_MUTED),
+                            ft.Row(
+                                spacing=2,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    self.edit_workplace_button,
+                                    self.add_workplace_button,
+                                ],
+                            ),
+                        ],
+                    ),
+                    self.workplace_chips_row,
+                ],
+            ),
+        )
+
         self.mode_time_btn = make_chip(
             "時刻で入力 (開始〜終了)", self._set_input_mode, data="time", active=True
         )
@@ -248,9 +300,10 @@ class SalaryCalculatorApp(ft.Container):
             "時間数で入力 (○.○h)", self._set_input_mode, data="hours", active=False
         )
 
+        active_wp = self.config.get_active_workplace()
         self.wage_field = ft.TextField(
             label="時給 (円)",
-            value=str(self.config.hourly_wage),
+            value=str(active_wp.hourly_wage),
             keyboard_type=ft.KeyboardType.NUMBER,
             dense=True,
             expand=True,
@@ -258,7 +311,7 @@ class SalaryCalculatorApp(ft.Container):
         )
         self.transport_field = ft.TextField(
             label="交通費 (円)",
-            value=str(self.config.default_transport),
+            value=str(active_wp.default_transport),
             keyboard_type=ft.KeyboardType.NUMBER,
             dense=True,
             expand=True,
@@ -447,6 +500,7 @@ class SalaryCalculatorApp(ft.Container):
             content=ft.Column(
                 spacing=12,
                 controls=[
+                    workplace_card,
                     ft.Row(spacing=8, controls=[self.mode_time_btn, self.mode_hours_btn]),
                     ft.Row(spacing=10, controls=[self.wage_field, self.transport_field]),
                     wage_presets,
@@ -547,12 +601,18 @@ class SalaryCalculatorApp(ft.Container):
             for row_spec in keypad_rows
         ]
 
+        self.calc_context_label = ft.Text(
+            "", size=11, color=TEXT_MUTED
+        )
+        self.calc_workplace_chips_row = ft.Row(wrap=True, spacing=6)
+
         return ft.Container(
             content=ft.Column(
                 spacing=10,
                 controls=[
                     display_box,
-                    ft.Text("給与クイック計算（設定時給・交通費を使用）", size=11, color=TEXT_MUTED),
+                    self.calc_workplace_chips_row,
+                    self.calc_context_label,
                     salary_quick_bar,
                     *rows,
                     ft.Text(
@@ -635,6 +695,22 @@ class SalaryCalculatorApp(ft.Container):
             ),
         )
 
+        self.workplace_summary_column = ft.Column(spacing=6)
+        self.workplace_summary_card = ft.Container(
+            bgcolor=BG_DARK,
+            border_radius=14,
+            padding=12,
+            border=ft.Border.all(1, ft.Colors.WHITE_12),
+            visible=False,
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Text("勤務先別の集計", size=12, weight=ft.FontWeight.W_600, color=TEXT_MUTED),
+                    self.workplace_summary_column,
+                ],
+            ),
+        )
+        self.summary_filter_row = ft.Row(wrap=True, spacing=6)
         self.shift_list_column = ft.Column(spacing=8)
 
         actions_row = ft.Row(
@@ -657,7 +733,9 @@ class SalaryCalculatorApp(ft.Container):
                 spacing=12,
                 controls=[
                     summary_card,
+                    self.workplace_summary_card,
                     actions_row,
+                    self.summary_filter_row,
                     self.shift_list_column,
                 ],
             )
@@ -682,10 +760,197 @@ class SalaryCalculatorApp(ft.Container):
         self.hours_inputs_box.visible = not is_time
         self._recalculate_preview()
 
+    def _refresh_workplace_ui(self) -> None:
+        active_wp = self.config.get_active_workplace()
+        self.header_wage_badge.content.value = (
+            f"{active_wp.name} {format_yen(active_wp.hourly_wage)}"
+        )
+        self.calc_context_label.value = (
+            f"給与クイック計算（{active_wp.name}: 時給{format_yen(active_wp.hourly_wage)} / "
+            f"交通費{format_yen(active_wp.default_transport)}）"
+        )
+        self.workplace_chips_row.controls = [
+            make_chip(
+                f"{wp.name} ({format_yen(wp.hourly_wage)})",
+                self._on_select_workplace,
+                data=wp.id,
+                active=(wp.id == active_wp.id),
+            )
+            for wp in self.config.workplaces
+        ]
+        self.calc_workplace_chips_row.controls = [
+            make_chip(
+                f"{wp.name} {format_yen(wp.hourly_wage)}",
+                self._on_select_workplace,
+                data=wp.id,
+                active=(wp.id == active_wp.id),
+            )
+            for wp in self.config.workplaces
+        ]
+
+    def select_workplace(self, workplace_id: str, *, update_ui: bool = True) -> None:
+        wp = self.config.set_active_workplace(workplace_id)
+        self.wage_field.value = str(wp.hourly_wage)
+        self.transport_field.value = str(wp.default_transport)
+        self._refresh_workplace_ui()
+        self._recalculate_preview(update_ui=False)
+        self._save_state()
+        if update_ui:
+            self.update()
+
+    def add_workplace(
+        self,
+        name: str,
+        hourly_wage: int,
+        default_transport: int = 0,
+        *,
+        update_ui: bool = True,
+    ) -> Workplace:
+        wp = self.config.add_workplace(name, hourly_wage, default_transport)
+        self.wage_field.value = str(wp.hourly_wage)
+        self.transport_field.value = str(wp.default_transport)
+        self._refresh_workplace_ui()
+        self._recalculate_preview(update_ui=False)
+        self._refresh_summary(update_ui=False)
+        self._save_state()
+        if update_ui:
+            self.update()
+        return wp
+
+    def _on_select_workplace(self, e) -> None:
+        self.select_workplace(str(e.control.data))
+
+    def _open_add_workplace_dialog(self, _) -> None:
+        self._open_workplace_dialog(workplace=None)
+
+    def _open_edit_workplace_dialog(self, _) -> None:
+        self._open_workplace_dialog(workplace=self.config.get_active_workplace())
+
+    def _open_workplace_dialog(self, workplace: Workplace | None) -> None:
+        is_edit = workplace is not None
+        name_field = ft.TextField(
+            label="勤務先名 (例: コンビニ / カフェ)",
+            value=workplace.name if workplace else "",
+            dense=True,
+            autofocus=True,
+        )
+        wage_field = ft.TextField(
+            label="時給 (円)",
+            value=str(workplace.hourly_wage if workplace else self.config.hourly_wage),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+        )
+        transport_field = ft.TextField(
+            label="交通費 (円)",
+            value=str(
+                workplace.default_transport if workplace else self.config.default_transport
+            ),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+        )
+        error_text = ft.Text("", size=12, color=ft.Colors.RED_300, visible=False)
+
+        def on_close(_):
+            self.app_page.pop_dialog()
+
+        def on_submit(_):
+            name = (name_field.value or "").strip()
+            wage = self._parse_int(wage_field.value, -1)
+            transport = self._parse_int(transport_field.value, 0)
+            if not name:
+                error_text.value = "勤務先名を入力してください。"
+                error_text.visible = True
+                dialog.update()
+                return
+            if wage <= 0:
+                error_text.value = "時給は1円以上で入力してください。"
+                error_text.visible = True
+                dialog.update()
+                return
+
+            self.app_page.pop_dialog()
+            if is_edit and workplace is not None:
+                self.config.update_workplace(
+                    workplace.id,
+                    name=name,
+                    hourly_wage=wage,
+                    default_transport=transport,
+                )
+                self.wage_field.value = str(wage)
+                self.transport_field.value = str(transport)
+                self._refresh_workplace_ui()
+                self._recalculate_preview(update_ui=False)
+                self._refresh_summary(update_ui=False)
+                self._save_state()
+                self.show_toast(f"「{name}」の設定を更新しました。")
+                self.update()
+            else:
+                wp = self.add_workplace(name, wage, transport, update_ui=False)
+                self.show_toast(f"勤務先「{wp.name}」(時給{format_yen(wp.hourly_wage)}) を追加しました。")
+                self.update()
+
+        def on_delete(_):
+            if workplace is None or len(self.config.workplaces) <= 1:
+                return
+            self.app_page.pop_dialog()
+            removed_name = workplace.name
+            active = self.config.remove_workplace(workplace.id)
+            if self.selected_summary_workplace_id == workplace.id:
+                self.selected_summary_workplace_id = "all"
+            self.wage_field.value = str(active.hourly_wage)
+            self.transport_field.value = str(active.default_transport)
+            self._refresh_workplace_ui()
+            self._recalculate_preview(update_ui=False)
+            self._refresh_summary(update_ui=False)
+            self._save_state()
+            self.show_toast(f"勤務先「{removed_name}」を削除しました。")
+            self.update()
+
+        actions: list[ft.Control] = []
+        if is_edit and len(self.config.workplaces) > 1:
+            actions.append(
+                ft.TextButton(
+                    content=ft.Text("削除", color=ft.Colors.RED_300),
+                    on_click=on_delete,
+                )
+            )
+        actions.extend(
+            [
+                ft.TextButton(content="キャンセル", on_click=on_close),
+                ft.Button(
+                    content="保存" if is_edit else "追加する",
+                    bgcolor=ACCENT_ORANGE,
+                    color=ft.Colors.WHITE,
+                    on_click=on_submit,
+                ),
+            ]
+        )
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            bgcolor=CARD_BG,
+            title=ft.Text(
+                "勤務先を編集" if is_edit else "勤務先を追加",
+                size=17,
+                weight=ft.FontWeight.BOLD,
+                color=ft.Colors.WHITE,
+            ),
+            content=ft.Column(
+                tight=True,
+                spacing=10,
+                width=320,
+                controls=[name_field, wage_field, transport_field, error_text],
+            ),
+            actions=actions,
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self.app_page.show_dialog(dialog)
+
     def _set_wage_preset(self, e) -> None:
         wage = int(e.control.data)
         self.wage_field.value = str(wage)
         self._recalculate_preview()
+        self._save_state()
 
     def _set_shift_preset(self, e) -> None:
         start_t, end_t, brk = e.control.data
@@ -722,14 +987,17 @@ class SalaryCalculatorApp(ft.Container):
             return default
 
     def _recalculate_preview(self, update_ui: bool = True) -> None:
-        wage = self._parse_int(self.wage_field.value, self.config.hourly_wage)
+        active_wp = self.config.get_active_workplace()
+        wage = self._parse_int(self.wage_field.value, active_wp.hourly_wage)
         transport = self._parse_int(self.transport_field.value, 0)
         brk = self._parse_int(self.break_field.value, 0)
 
         if wage > 0:
+            active_wp.hourly_wage = wage
             self.config.hourly_wage = wage
-            self.header_wage_badge.content.value = f"標準時給 {format_yen(wage)}"
+        active_wp.default_transport = transport
         self.config.default_transport = transport
+        self._refresh_workplace_ui()
 
         try:
             if self.input_mode == "time":
@@ -789,6 +1057,7 @@ class SalaryCalculatorApp(ft.Container):
             start_t = f"{self._parse_float(self.hours_field.value):g}h入力"
             end_t = ""
 
+        active_wp = self.config.get_active_workplace()
         record = ShiftRecord.from_calculation(
             self.latest_calc,
             date_label=(self.date_field.value or "").strip() or today_label(),
@@ -796,6 +1065,8 @@ class SalaryCalculatorApp(ft.Container):
             start_time=start_t,
             end_time=end_t,
             hourly_wage=self.config.hourly_wage,
+            workplace_id=active_wp.id,
+            workplace_name=active_wp.name,
         )
         self.shifts.insert(0, record)
         self._save_state()
@@ -905,16 +1176,20 @@ class SalaryCalculatorApp(ft.Container):
         if not self.shifts:
             self.show_toast("コピーするシフトがありません。")
             return
-        lines = ["日付,メモ,勤務,休憩(分),時給,実働(分),基本給,割増手当,交通費,総支給額"]
+        lines = ["日付,勤務先,メモ,勤務,休憩(分),時給,実働(分),基本給,割増手当,交通費,総支給額"]
         for s in self.shifts:
             span = f"{s.start_time}-{s.end_time}" if s.end_time else s.start_time
             lines.append(
-                f"{s.date_label},{s.note},{span},{s.break_minutes},{s.hourly_wage},"
-                f"{s.worked_minutes},{s.base_pay},{s.overtime_bonus + s.night_bonus},"
-                f"{s.transport_pay},{s.gross_pay}"
+                f"{s.date_label},{s.workplace_name},{s.note},{span},{s.break_minutes},"
+                f"{s.hourly_wage},{s.worked_minutes},{s.base_pay},"
+                f"{s.overtime_bonus + s.night_bonus},{s.transport_pay},{s.gross_pay}"
             )
         await ft.Clipboard().set("\n".join(lines))
         self.show_toast("シフト一覧をCSV形式でコピーしました。")
+
+    def _on_summary_filter_change(self, e) -> None:
+        self.selected_summary_workplace_id = str(e.control.data)
+        self._refresh_summary()
 
     def _refresh_summary(self, update_ui: bool = True) -> None:
         summary = summarize_shifts(self.shifts, deduction_rate=self.config.deduction_rate)
@@ -944,22 +1219,108 @@ class SalaryCalculatorApp(ft.Container):
             f"({format_yen(summary.total_gross_pay)} / ¥85,833)"
         )
 
+        wp_summaries = summarize_by_workplace(self.shifts)
+        self.workplace_summary_column.controls.clear()
+        self.workplace_summary_card.visible = bool(wp_summaries)
+        for ws in wp_summaries:
+            detail_parts = [
+                f"{ws.shift_count}日",
+                format_minutes_hm(ws.total_worked_minutes),
+            ]
+            if ws.total_transport_pay > 0:
+                detail_parts.append(f"交通費{format_yen(ws.total_transport_pay)}")
+            self.workplace_summary_column.controls.append(
+                ft.Container(
+                    bgcolor=PANEL_BG,
+                    border_radius=10,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Column(
+                                spacing=1,
+                                expand=True,
+                                controls=[
+                                    ft.Text(
+                                        ws.workplace_name,
+                                        size=13,
+                                        weight=ft.FontWeight.W_600,
+                                        color=ft.Colors.WHITE,
+                                    ),
+                                    ft.Text(
+                                        " / ".join(detail_parts),
+                                        size=11,
+                                        color=TEXT_MUTED,
+                                    ),
+                                ],
+                            ),
+                            ft.Text(
+                                format_yen(ws.total_gross_pay),
+                                size=14,
+                                weight=ft.FontWeight.BOLD,
+                                color=ACCENT_TEAL,
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+        filter_options: list[tuple[str, str]] = [("all", "すべて")]
+        seen_ids: set[str] = {"all"}
+        for wp in self.config.workplaces:
+            if wp.id not in seen_ids:
+                filter_options.append((wp.id, wp.name))
+                seen_ids.add(wp.id)
+        for ws in wp_summaries:
+            if ws.workplace_id not in seen_ids:
+                filter_options.append((ws.workplace_id, ws.workplace_name))
+                seen_ids.add(ws.workplace_id)
+        if self.selected_summary_workplace_id not in seen_ids:
+            self.selected_summary_workplace_id = "all"
+
+        self.summary_filter_row.visible = len(filter_options) > 2
+        self.summary_filter_row.controls = [
+            make_chip(
+                label,
+                self._on_summary_filter_change,
+                data=wp_id,
+                active=(self.selected_summary_workplace_id == wp_id),
+            )
+            for wp_id, label in filter_options
+        ]
+
+        filtered_shifts = (
+            self.shifts
+            if self.selected_summary_workplace_id == "all"
+            else [
+                s
+                for s in self.shifts
+                if s.workplace_id == self.selected_summary_workplace_id
+            ]
+        )
+
         self.shift_list_column.controls.clear()
-        if not self.shifts:
+        if not filtered_shifts:
+            empty_msg = (
+                "まだシフトが記録されていません。「かんたん給料」タブから追加できます。"
+                if not self.shifts
+                else "選択中の勤務先のシフト記録はありません。"
+            )
             self.shift_list_column.controls.append(
                 ft.Container(
                     bgcolor=PANEL_BG,
                     border_radius=12,
                     padding=16,
                     content=ft.Text(
-                        "まだシフトが記録されていません。「かんたん給料」タブから追加できます。",
+                        empty_msg,
                         size=13,
                         color=TEXT_MUTED,
                     ),
                 )
             )
         else:
-            for s in self.shifts:
+            for s in filtered_shifts:
                 time_info = f"{s.start_time}〜{s.end_time}" if s.end_time else s.start_time
                 sub_parts = [
                     time_info,
@@ -971,7 +1332,9 @@ class SalaryCalculatorApp(ft.Container):
                 if s.transport_pay > 0:
                     sub_parts.append(f"交通費{format_yen(s.transport_pay)}")
 
-                title = s.date_label if not s.note else f"{s.date_label}・{s.note}"
+                wp_prefix = f"[{s.workplace_name}] " if s.workplace_name else ""
+                base_title = s.date_label if not s.note else f"{s.date_label}・{s.note}"
+                title = f"{wp_prefix}{base_title}"
                 self.shift_list_column.controls.append(
                     ft.Container(
                         bgcolor=PANEL_BG,

@@ -3,13 +3,25 @@ from __future__ import annotations
 import json
 import math
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Literal
 
 RoundingMode = Literal["floor", "round", "ceil"]
+DEFAULT_WORKPLACE_ID = "default"
+DEFAULT_WORKPLACE_NAME = "メインバイト"
+
+
+@dataclass
+class Workplace:
+    """掛け持ち対応のための勤務先設定。"""
+
+    id: str
+    name: str
+    hourly_wage: int = 1200
+    default_transport: int = 500
 
 
 @dataclass
@@ -25,6 +37,105 @@ class SalaryConfig:
     default_transport: int = 500
     deduction_rate: float = 0.0  # 控除率(%) 0〜50
     rounding_mode: RoundingMode = "floor"
+    workplaces: list[Workplace] = field(default_factory=list)
+    active_workplace_id: str = DEFAULT_WORKPLACE_ID
+
+    def __post_init__(self) -> None:
+        self.hourly_wage = max(0, int(self.hourly_wage))
+        self.default_transport = max(0, int(self.default_transport))
+        if not self.workplaces:
+            self.workplaces = [
+                Workplace(
+                    id=DEFAULT_WORKPLACE_ID,
+                    name=DEFAULT_WORKPLACE_NAME,
+                    hourly_wage=self.hourly_wage,
+                    default_transport=self.default_transport,
+                )
+            ]
+            self.active_workplace_id = DEFAULT_WORKPLACE_ID
+        else:
+            active = self._find_workplace(self.active_workplace_id) or self.workplaces[0]
+            self.active_workplace_id = active.id
+            self.hourly_wage = max(0, int(active.hourly_wage))
+            self.default_transport = max(0, int(active.default_transport))
+
+    def _find_workplace(self, workplace_id: str) -> Workplace | None:
+        for wp in self.workplaces:
+            if wp.id == workplace_id:
+                return wp
+        return None
+
+    def get_active_workplace(self) -> Workplace:
+        wp = self._find_workplace(self.active_workplace_id)
+        if wp is not None:
+            return wp
+        return self.workplaces[0]
+
+    def set_active_workplace(self, workplace_id: str) -> Workplace:
+        wp = self._find_workplace(workplace_id)
+        if wp is None:
+            raise ValueError(f"勤務先が見つかりません: {workplace_id}")
+        self.active_workplace_id = wp.id
+        self.hourly_wage = wp.hourly_wage
+        self.default_transport = wp.default_transport
+        return wp
+
+    def add_workplace(
+        self,
+        name: str,
+        hourly_wage: int,
+        default_transport: int = 0,
+    ) -> Workplace:
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ValueError("勤務先名を入力してください。")
+        wage = max(0, int(hourly_wage))
+        transport = max(0, int(default_transport))
+        wp = Workplace(
+            id=uuid.uuid4().hex[:8],
+            name=cleaned_name,
+            hourly_wage=wage,
+            default_transport=transport,
+        )
+        self.workplaces.append(wp)
+        self.set_active_workplace(wp.id)
+        return wp
+
+    def update_workplace(
+        self,
+        workplace_id: str,
+        *,
+        name: str | None = None,
+        hourly_wage: int | None = None,
+        default_transport: int | None = None,
+    ) -> Workplace:
+        wp = self._find_workplace(workplace_id)
+        if wp is None:
+            raise ValueError(f"勤務先が見つかりません: {workplace_id}")
+        if name is not None:
+            cleaned_name = name.strip()
+            if not cleaned_name:
+                raise ValueError("勤務先名を入力してください。")
+            wp.name = cleaned_name
+        if hourly_wage is not None:
+            wp.hourly_wage = max(0, int(hourly_wage))
+        if default_transport is not None:
+            wp.default_transport = max(0, int(default_transport))
+        if wp.id == self.active_workplace_id:
+            self.hourly_wage = wp.hourly_wage
+            self.default_transport = wp.default_transport
+        return wp
+
+    def remove_workplace(self, workplace_id: str) -> Workplace:
+        if len(self.workplaces) <= 1:
+            raise ValueError("最後の勤務先は削除できません。")
+        remaining = [wp for wp in self.workplaces if wp.id != workplace_id]
+        if len(remaining) == len(self.workplaces):
+            raise ValueError(f"勤務先が見つかりません: {workplace_id}")
+        self.workplaces = remaining
+        if self.active_workplace_id == workplace_id:
+            return self.set_active_workplace(self.workplaces[0].id)
+        return self.get_active_workplace()
 
 
 @dataclass
@@ -66,6 +177,8 @@ class ShiftRecord:
     night_bonus: int
     transport_pay: int
     gross_pay: int
+    workplace_id: str = DEFAULT_WORKPLACE_ID
+    workplace_name: str = DEFAULT_WORKPLACE_NAME
 
     @classmethod
     def from_calculation(
@@ -77,6 +190,8 @@ class ShiftRecord:
         start_time: str,
         end_time: str,
         hourly_wage: int,
+        workplace_id: str = DEFAULT_WORKPLACE_ID,
+        workplace_name: str = DEFAULT_WORKPLACE_NAME,
     ) -> ShiftRecord:
         return cls(
             id=uuid.uuid4().hex[:8],
@@ -94,6 +209,8 @@ class ShiftRecord:
             night_bonus=calc.night_bonus,
             transport_pay=calc.transport_pay,
             gross_pay=calc.gross_pay,
+            workplace_id=workplace_id or DEFAULT_WORKPLACE_ID,
+            workplace_name=workplace_name or DEFAULT_WORKPLACE_NAME,
         )
 
 
@@ -111,6 +228,22 @@ class MonthlySummary:
     total_gross_pay: int
     estimated_deduction: int
     estimated_net_pay: int
+
+
+@dataclass
+class WorkplaceSummary:
+    """勤務先別の月間集計結果。"""
+
+    workplace_id: str
+    workplace_name: str
+    shift_count: int
+    total_worked_minutes: int
+    total_overtime_minutes: int
+    total_night_minutes: int
+    total_base_pay: int
+    total_bonus_pay: int
+    total_transport_pay: int
+    total_gross_pay: int
 
 
 def parse_hhmm(time_str: str) -> int:
@@ -371,6 +504,35 @@ def summarize_shifts(
     )
 
 
+def summarize_by_workplace(shifts: list[ShiftRecord]) -> list[WorkplaceSummary]:
+    """勤務先ごとにシフトを集計する。"""
+    grouped: dict[str, list[ShiftRecord]] = {}
+    names: dict[str, str] = {}
+    for shift in shifts:
+        wp_id = shift.workplace_id or DEFAULT_WORKPLACE_ID
+        wp_name = shift.workplace_name or DEFAULT_WORKPLACE_NAME
+        grouped.setdefault(wp_id, []).append(shift)
+        names[wp_id] = wp_name
+
+    summaries: list[WorkplaceSummary] = []
+    for wp_id, wp_shifts in grouped.items():
+        summaries.append(
+            WorkplaceSummary(
+                workplace_id=wp_id,
+                workplace_name=names[wp_id],
+                shift_count=len(wp_shifts),
+                total_worked_minutes=sum(s.worked_minutes for s in wp_shifts),
+                total_overtime_minutes=sum(s.overtime_minutes for s in wp_shifts),
+                total_night_minutes=sum(s.night_minutes for s in wp_shifts),
+                total_base_pay=sum(s.base_pay for s in wp_shifts),
+                total_bonus_pay=sum(s.overtime_bonus + s.night_bonus for s in wp_shifts),
+                total_transport_pay=sum(s.transport_pay for s in wp_shifts),
+                total_gross_pay=sum(s.gross_pay for s in wp_shifts),
+            )
+        )
+    return summaries
+
+
 def serialize_app_state(config: SalaryConfig, shifts: list[ShiftRecord]) -> str:
     """設定とシフト一覧を JSON 文字列へシリアライズする。"""
     payload = {
@@ -395,6 +557,30 @@ def deserialize_app_state(raw_text: str) -> tuple[SalaryConfig, list[ShiftRecord
     if not isinstance(cfg_raw, dict):
         cfg_raw = {}
 
+    workplaces: list[Workplace] = []
+    raw_workplaces = cfg_raw.get("workplaces", [])
+    if isinstance(raw_workplaces, list):
+        for wp_item in raw_workplaces:
+            if not isinstance(wp_item, dict):
+                continue
+            wp_id = str(wp_item.get("id", "")).strip()
+            wp_name = str(wp_item.get("name", "")).strip()
+            if not wp_id or not wp_name:
+                continue
+            try:
+                workplaces.append(
+                    Workplace(
+                        id=wp_id,
+                        name=wp_name,
+                        hourly_wage=max(0, int(wp_item.get("hourly_wage", 1200))),
+                        default_transport=max(
+                            0, int(wp_item.get("default_transport", 0))
+                        ),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+
     config = SalaryConfig(
         hourly_wage=int(cfg_raw.get("hourly_wage", 1200)),
         overtime_threshold_minutes=int(cfg_raw.get("overtime_threshold_minutes", 480)),
@@ -405,6 +591,10 @@ def deserialize_app_state(raw_text: str) -> tuple[SalaryConfig, list[ShiftRecord
         default_transport=int(cfg_raw.get("default_transport", 500)),
         deduction_rate=float(cfg_raw.get("deduction_rate", 0.0)),
         rounding_mode=cfg_raw.get("rounding_mode", "floor"),
+        workplaces=workplaces,
+        active_workplace_id=str(
+            cfg_raw.get("active_workplace_id", DEFAULT_WORKPLACE_ID)
+        ),
     )
 
     records: list[ShiftRecord] = []
