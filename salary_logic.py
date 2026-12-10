@@ -37,6 +37,7 @@ class SalaryConfig:
     night_rate_bonus: float = 0.25  # 22:00〜05:00 に追加される割増率
     night_start_hour: int = 22
     night_end_hour: int = 5
+    holiday_rate_bonus: float = 0.25  # 土日祝に追加される割増率
     default_transport: int = 500
     deduction_rate: float = 0.0  # 控除率(%) 0〜50
     rounding_mode: RoundingMode = "floor"
@@ -155,6 +156,7 @@ class ShiftCalculation:
     base_pay: int
     overtime_bonus: int
     night_bonus: int
+    holiday_bonus: int
     transport_pay: int
     gross_pay: int
     estimated_deduction: int
@@ -183,6 +185,8 @@ class ShiftRecord:
     workplace_id: str = DEFAULT_WORKPLACE_ID
     workplace_name: str = DEFAULT_WORKPLACE_NAME
     shift_date: str = ""
+    holiday_bonus: int = 0
+    is_holiday: bool = False
 
     @classmethod
     def from_calculation(
@@ -197,6 +201,7 @@ class ShiftRecord:
         workplace_id: str = DEFAULT_WORKPLACE_ID,
         workplace_name: str = DEFAULT_WORKPLACE_NAME,
         shift_date: str = "",
+        is_holiday: bool = False,
     ) -> ShiftRecord:
         resolved_date = shift_date.strip()
         if not resolved_date:
@@ -222,6 +227,8 @@ class ShiftRecord:
             workplace_id=workplace_id or DEFAULT_WORKPLACE_ID,
             workplace_name=workplace_name or DEFAULT_WORKPLACE_NAME,
             shift_date=resolved_date,
+            holiday_bonus=calc.holiday_bonus,
+            is_holiday=is_holiday,
         )
 
 
@@ -271,6 +278,11 @@ class DailyCalendarSummary:
 def format_date_label(target_date: date) -> str:
     """date を 'MM/DD (曜)' 形式へ整形する。"""
     return f"{target_date.month:02d}/{target_date.day:02d} ({WEEKDAYS_JA[target_date.weekday()]})"
+
+
+def is_weekend(target_date: date) -> bool:
+    """土日かどうかを返す（休日加給の自動判定用）。"""
+    return target_date.weekday() >= 5
 
 
 def parse_shift_date(
@@ -429,6 +441,7 @@ def _build_calculation(
     hourly_wage: int,
     transport_pay: int,
     config: SalaryConfig,
+    is_holiday: bool = False,
 ) -> ShiftCalculation:
     hourly_wage = max(0, int(hourly_wage))
     transport_pay = max(0, int(transport_pay))
@@ -437,6 +450,7 @@ def _build_calculation(
     per_minute = hourly_wage / 60.0
     overtime_extra_ratio = max(0.0, config.overtime_rate - 1.0)
     night_extra_ratio = max(0.0, config.night_rate_bonus)
+    holiday_extra_ratio = max(0.0, config.holiday_rate_bonus)
 
     base_pay = _apply_rounding(worked_minutes * per_minute, config.rounding_mode)
     overtime_bonus = _apply_rounding(
@@ -445,10 +459,17 @@ def _build_calculation(
     night_bonus = _apply_rounding(
         night_minutes * per_minute * night_extra_ratio, config.rounding_mode
     )
+    holiday_bonus = (
+        _apply_rounding(
+            worked_minutes * per_minute * holiday_extra_ratio, config.rounding_mode
+        )
+        if is_holiday
+        else 0
+    )
 
-    gross_pay = base_pay + overtime_bonus + night_bonus + transport_pay
+    gross_pay = base_pay + overtime_bonus + night_bonus + holiday_bonus + transport_pay
     deduction_rate = min(max(config.deduction_rate, 0.0), 50.0) / 100.0
-    taxable = base_pay + overtime_bonus + night_bonus
+    taxable = base_pay + overtime_bonus + night_bonus + holiday_bonus
     estimated_deduction = _apply_rounding(taxable * deduction_rate, "floor")
     net_pay = gross_pay - estimated_deduction
 
@@ -463,6 +484,7 @@ def _build_calculation(
         base_pay=base_pay,
         overtime_bonus=overtime_bonus,
         night_bonus=night_bonus,
+        holiday_bonus=holiday_bonus,
         transport_pay=transport_pay,
         gross_pay=gross_pay,
         estimated_deduction=estimated_deduction,
@@ -478,6 +500,7 @@ def calculate_shift_from_times(
     hourly_wage: int | None = None,
     transport_pay: int | None = None,
     config: SalaryConfig | None = None,
+    is_holiday: bool = False,
 ) -> ShiftCalculation:
     """開始時刻・終了時刻（日跨ぎ対応）から休憩・残業・深夜割増を含めて給与計算する。"""
     cfg = config or SalaryConfig()
@@ -551,6 +574,7 @@ def calculate_shift_from_times(
         hourly_wage=wage,
         transport_pay=transport,
         config=cfg,
+        is_holiday=is_holiday,
     )
 
 
@@ -562,6 +586,7 @@ def calculate_shift_from_hours(
     hourly_wage: int | None = None,
     transport_pay: int | None = None,
     config: SalaryConfig | None = None,
+    is_holiday: bool = False,
 ) -> ShiftCalculation:
     """勤務時間(h)の直接入力から給与計算する。"""
     cfg = config or SalaryConfig()
@@ -591,6 +616,7 @@ def calculate_shift_from_hours(
         hourly_wage=wage,
         transport_pay=transport,
         config=cfg,
+        is_holiday=is_holiday,
     )
 
 
@@ -603,7 +629,7 @@ def summarize_shifts(
     total_overtime = sum(s.overtime_minutes for s in shifts)
     total_night = sum(s.night_minutes for s in shifts)
     total_base = sum(s.base_pay for s in shifts)
-    total_bonus = sum(s.overtime_bonus + s.night_bonus for s in shifts)
+    total_bonus = sum(s.overtime_bonus + s.night_bonus + s.holiday_bonus for s in shifts)
     total_transport = sum(s.transport_pay for s in shifts)
     total_gross = sum(s.gross_pay for s in shifts)
 
@@ -647,7 +673,10 @@ def summarize_by_workplace(shifts: list[ShiftRecord]) -> list[WorkplaceSummary]:
                 total_overtime_minutes=sum(s.overtime_minutes for s in wp_shifts),
                 total_night_minutes=sum(s.night_minutes for s in wp_shifts),
                 total_base_pay=sum(s.base_pay for s in wp_shifts),
-                total_bonus_pay=sum(s.overtime_bonus + s.night_bonus for s in wp_shifts),
+                total_bonus_pay=sum(
+                    s.overtime_bonus + s.night_bonus + s.holiday_bonus
+                    for s in wp_shifts
+                ),
                 total_transport_pay=sum(s.transport_pay for s in wp_shifts),
                 total_gross_pay=sum(s.gross_pay for s in wp_shifts),
             )
@@ -710,6 +739,7 @@ def deserialize_app_state(raw_text: str) -> tuple[SalaryConfig, list[ShiftRecord
         night_rate_bonus=float(cfg_raw.get("night_rate_bonus", 0.25)),
         night_start_hour=int(cfg_raw.get("night_start_hour", 22)),
         night_end_hour=int(cfg_raw.get("night_end_hour", 5)),
+        holiday_rate_bonus=float(cfg_raw.get("holiday_rate_bonus", 0.25)),
         default_transport=int(cfg_raw.get("default_transport", 500)),
         deduction_rate=float(cfg_raw.get("deduction_rate", 0.0)),
         rounding_mode=cfg_raw.get("rounding_mode", "floor"),

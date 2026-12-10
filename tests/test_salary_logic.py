@@ -15,6 +15,7 @@ from salary_logic import (
     format_date_label,
     format_minutes_hm,
     format_yen,
+    is_weekend,
     parse_shift_date,
     serialize_app_state,
     shift_month,
@@ -332,3 +333,74 @@ def test_build_month_calendar_and_filter():
     assert daily_map[10].shift_count == 2
     assert daily_map[10].total_gross_pay == 7000
     assert 25 not in daily_map
+
+
+def test_holiday_bonus_from_times_and_hours():
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=0, holiday_rate_bonus=0.25)
+
+    res = calculate_shift_from_times(
+        "09:00", "17:00", break_minutes=60, config=cfg, is_holiday=True
+    )
+    assert res.worked_minutes == 420
+    assert res.base_pay == 7000
+    assert res.holiday_bonus == 1750
+    assert res.gross_pay == 8750
+
+    res_hours = calculate_shift_from_hours(8.0, config=cfg, is_holiday=True)
+    assert res_hours.base_pay == 8000
+    assert res_hours.holiday_bonus == 2000
+    assert res_hours.gross_pay == 10000
+
+    assert calculate_shift_from_hours(8.0, config=cfg).holiday_bonus == 0
+
+
+def test_summary_includes_holiday_bonus():
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=0)
+    calc = calculate_shift_from_times(
+        "09:00", "17:00", break_minutes=0, config=cfg, is_holiday=True
+    )
+    record = ShiftRecord.from_calculation(
+        calc,
+        date_label="12/06 (土)",
+        note="",
+        start_time="09:00",
+        end_time="17:00",
+        hourly_wage=1000,
+        shift_date="2026-12-06",
+        is_holiday=True,
+    )
+
+    assert record.holiday_bonus == 2000
+    assert record.is_holiday is True
+
+    summary = summarize_shifts([record])
+    assert summary.total_bonus_pay == 2000
+    assert summary.total_gross_pay == 10000
+
+
+def test_holiday_state_serialization_roundtrip():
+    cfg = SalaryConfig(holiday_rate_bonus=0.35)
+    calc = calculate_shift_from_hours(
+        6.0, hourly_wage=1200, transport_pay=0, config=cfg, is_holiday=True
+    )
+    record = ShiftRecord.from_calculation(
+        calc,
+        date_label="12/07 (日)",
+        note="休日",
+        start_time="6h入力",
+        end_time="",
+        hourly_wage=1200,
+        shift_date="2026-12-07",
+        is_holiday=True,
+    )
+
+    loaded_cfg, loaded = deserialize_app_state(serialize_app_state(cfg, [record]))
+    assert loaded_cfg.holiday_rate_bonus == 0.35
+    assert loaded[0].holiday_bonus == calc.holiday_bonus == 2520
+    assert loaded[0].is_holiday is True
+
+
+def test_is_weekend_helper():
+    assert is_weekend(date(2026, 12, 5)) is True
+    assert is_weekend(date(2026, 12, 6)) is True
+    assert is_weekend(date(2026, 12, 10)) is False

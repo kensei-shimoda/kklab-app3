@@ -20,6 +20,7 @@ from salary_logic import (
     format_date_label,
     format_minutes_hm,
     format_yen,
+    is_weekend,
     parse_shift_date,
     serialize_app_state,
     shift_month,
@@ -168,6 +169,9 @@ class SalaryCalculatorApp(ft.Container):
         self.wage_field.value = str(active_wp.hourly_wage)
         self.transport_field.value = str(active_wp.default_transport)
         self.deduction_slider.value = self.config.deduction_rate
+        holiday_pct = int(round(self.config.holiday_rate_bonus * 100))
+        self.holiday_rate_dropdown.options = self._holiday_rate_options(holiday_pct)
+        self.holiday_rate_dropdown.value = str(holiday_pct)
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
@@ -253,6 +257,18 @@ class SalaryCalculatorApp(ft.Container):
                 self.summary_view,
             ],
         )
+
+    def _holiday_rate_options(self, current_pct: int) -> list[ft.dropdown.Option]:
+        presets = {0: "なし", 25: "+25%", 35: "+35%"}
+        options = [
+            ft.dropdown.Option(key=str(pct), text=text)
+            for pct, text in presets.items()
+        ]
+        if current_pct not in presets:
+            options.append(
+                ft.dropdown.Option(key=str(current_pct), text=f"+{current_pct}%")
+            )
+        return options
 
     def _build_shift_view(self) -> ft.Container:
         self.workplace_chips_row = ft.Row(wrap=True, spacing=6)
@@ -468,19 +484,42 @@ class SalaryCalculatorApp(ft.Container):
                         controls=[
                             make_stat_tile("実働時間", self.preview_worked_text),
                             make_stat_tile("基本給", self.preview_base_text),
-                            make_stat_tile("残業/深夜手当", self.preview_bonus_text, ACCENT_ORANGE),
+                            make_stat_tile("残業/深夜/休日", self.preview_bonus_text, ACCENT_ORANGE),
                         ],
                     ),
                 ],
             ),
         )
 
-        # シフト保存行
+        # 日付・休日加給（先頭に配置）
         self.date_field = ft.TextField(
             label="日付",
-            value=today_label(),
+            value=format_date_label(self._draft_shift_date or date.today()),
             dense=True,
-            width=145,
+            expand=True,
+            on_change=self._on_date_changed,
+        )
+        date_picker_button = ft.IconButton(
+            icon=ft.Icons.CALENDAR_MONTH_ROUNDED,
+            icon_color=ACCENT_TEAL,
+            icon_size=22,
+            tooltip="カレンダーから日付を選択",
+            on_click=self._open_date_picker,
+        )
+        self.holiday_switch = ft.Switch(
+            label="土日祝 加給",
+            value=is_weekend(self._draft_shift_date or date.today()),
+            active_color=ACCENT_ORANGE,
+            on_change=self._on_holiday_toggle,
+        )
+        holiday_pct = int(round(self.config.holiday_rate_bonus * 100))
+        self.holiday_rate_dropdown = ft.Dropdown(
+            label="休日割増",
+            value=str(holiday_pct),
+            width=120,
+            dense=True,
+            options=self._holiday_rate_options(holiday_pct),
+            on_select=self._on_holiday_rate_changed,
         )
         self.note_field = ft.TextField(
             label="メモ (例: 通常シフト)",
@@ -488,6 +527,29 @@ class SalaryCalculatorApp(ft.Container):
             dense=True,
             expand=True,
         )
+
+        date_card = ft.Container(
+            bgcolor=PANEL_BG,
+            border_radius=12,
+            padding=10,
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[self.date_field, date_picker_button],
+                    ),
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[self.holiday_switch, self.holiday_rate_dropdown],
+                    ),
+                    self.note_field,
+                ],
+            ),
+        )
+
         save_button = ft.Button(
             content=ft.Row(
                 alignment=ft.MainAxisAlignment.CENTER,
@@ -508,6 +570,7 @@ class SalaryCalculatorApp(ft.Container):
             content=ft.Column(
                 spacing=12,
                 controls=[
+                    date_card,
                     workplace_card,
                     ft.Row(spacing=8, controls=[self.mode_time_btn, self.mode_hours_btn]),
                     ft.Row(spacing=10, controls=[self.wage_field, self.transport_field]),
@@ -516,7 +579,6 @@ class SalaryCalculatorApp(ft.Container):
                     self.hours_inputs_box,
                     break_row,
                     preview_card,
-                    ft.Row(spacing=10, controls=[self.date_field, self.note_field]),
                     save_button,
                 ],
             )
@@ -912,6 +974,53 @@ class SalaryCalculatorApp(ft.Container):
         self.hours_inputs_box.visible = not is_time
         self._recalculate_preview()
 
+    def _sync_holiday_from_date(self) -> None:
+        resolved = self._resolve_shift_date(self.date_field.value or "")
+        if resolved is not None:
+            self.holiday_switch.value = is_weekend(resolved)
+
+    def _on_date_changed(self, _) -> None:
+        self._sync_holiday_from_date()
+        self._recalculate_preview()
+
+    def _on_holiday_toggle(self, _) -> None:
+        self._recalculate_preview()
+
+    def _on_holiday_rate_changed(self, e) -> None:
+        try:
+            pct = float(e.control.value)
+        except (TypeError, ValueError):
+            pct = 0.0
+        self.config.holiday_rate_bonus = max(0.0, pct) / 100.0
+        self._save_state()
+        self._recalculate_preview()
+
+    def _open_date_picker(self, _) -> None:
+        current = self._resolve_shift_date(self.date_field.value or "") or date.today()
+
+        def on_date_selected(e) -> None:
+            selected = e.control.value
+            if isinstance(selected, datetime):
+                selected = selected.date()
+            if isinstance(selected, date):
+                self._draft_shift_date = selected
+                self.date_field.value = format_date_label(selected)
+                self._sync_holiday_from_date()
+                self._recalculate_preview()
+            self.app_page.pop_dialog()
+
+        date_picker = ft.DatePicker(
+            value=current,
+            first_date=date(2000, 1, 1),
+            last_date=date(2100, 12, 31),
+            modal=True,
+            help_text="シフト日を選択",
+            confirm_text="決定",
+            cancel_text="キャンセル",
+            on_change=on_date_selected,
+        )
+        self.app_page.show_dialog(date_picker)
+
     def _refresh_workplace_ui(self) -> None:
         active_wp = self.config.get_active_workplace()
         self.header_wage_badge.content.value = (
@@ -1151,6 +1260,8 @@ class SalaryCalculatorApp(ft.Container):
         self.config.default_transport = transport
         self._refresh_workplace_ui()
 
+        is_holiday = bool(self.holiday_switch.value)
+
         try:
             if self.input_mode == "time":
                 calc = calculate_shift_from_times(
@@ -1160,6 +1271,7 @@ class SalaryCalculatorApp(ft.Container):
                     hourly_wage=wage,
                     transport_pay=transport,
                     config=self.config,
+                    is_holiday=is_holiday,
                 )
             else:
                 hours = self._parse_float(self.hours_field.value, 0.0)
@@ -1171,6 +1283,7 @@ class SalaryCalculatorApp(ft.Container):
                     hourly_wage=wage,
                     transport_pay=transport,
                     config=self.config,
+                    is_holiday=is_holiday,
                 )
             self.latest_calc = calc
             self.preview_error_text.visible = False
@@ -1183,7 +1296,9 @@ class SalaryCalculatorApp(ft.Container):
                 self.preview_net_text.value = f"交通費 {format_yen(calc.transport_pay)} 込"
             self.preview_worked_text.value = format_minutes_hm(calc.worked_minutes)
             self.preview_base_text.value = format_yen(calc.base_pay)
-            self.preview_bonus_text.value = format_yen(calc.overtime_bonus + calc.night_bonus)
+            self.preview_bonus_text.value = format_yen(
+                calc.overtime_bonus + calc.night_bonus + calc.holiday_bonus
+            )
         except ValueError as err:
             self.latest_calc = None
             self.preview_error_text.value = str(err)
@@ -1217,6 +1332,7 @@ class SalaryCalculatorApp(ft.Container):
 
         label_text = (self.date_field.value or "").strip() or today_label()
         resolved_date = self._resolve_shift_date(label_text)
+        is_holiday = bool(self.holiday_switch.value)
         active_wp = self.config.get_active_workplace()
         record = ShiftRecord.from_calculation(
             self.latest_calc,
@@ -1228,6 +1344,7 @@ class SalaryCalculatorApp(ft.Container):
             workplace_id=active_wp.id,
             workplace_name=active_wp.name,
             shift_date=resolved_date.isoformat() if resolved_date is not None else "",
+            is_holiday=is_holiday,
         )
         self.shifts.insert(0, record)
         if resolved_date is not None:
@@ -1355,7 +1472,7 @@ class SalaryCalculatorApp(ft.Container):
             lines.append(
                 f"{s.date_label},{s.workplace_name},{s.note},{span},{s.break_minutes},"
                 f"{s.hourly_wage},{s.worked_minutes},{s.base_pay},"
-                f"{s.overtime_bonus + s.night_bonus},{s.transport_pay},{s.gross_pay}"
+                f"{s.overtime_bonus + s.night_bonus + s.holiday_bonus},{s.transport_pay},{s.gross_pay}"
             )
         await ft.Clipboard().set("\n".join(lines))
         self.show_toast(f"{self.summary_year}年{self.summary_month}月のシフトをCSV形式でコピーしました。")
@@ -1403,6 +1520,7 @@ class SalaryCalculatorApp(ft.Container):
             target_date = date(self.summary_year, self.summary_month, 1)
         self._draft_shift_date = target_date
         self.date_field.value = format_date_label(target_date)
+        self._sync_holiday_from_date()
         self.tabs.selected_index = 0
         self.shift_view.visible = True
         self.calc_view.visible = False
@@ -1693,8 +1811,9 @@ class SalaryCalculatorApp(ft.Container):
                     format_minutes_hm(s.worked_minutes),
                     f"時給{format_yen(s.hourly_wage)}",
                 ]
-                if s.overtime_bonus + s.night_bonus > 0:
-                    sub_parts.append(f"割増+{format_yen(s.overtime_bonus + s.night_bonus)}")
+                bonus_total = s.overtime_bonus + s.night_bonus + s.holiday_bonus
+                if bonus_total > 0:
+                    sub_parts.append(f"割増+{format_yen(bonus_total)}")
                 if s.transport_pay > 0:
                     sub_parts.append(f"交通費{format_yen(s.transport_pay)}")
 

@@ -33,6 +33,9 @@ def test_app_instantiation_and_interactions(tmp_path, monkeypatch):
     # Patch control.update() because app is not mounted on a live Flet socket
     monkeypatch.setattr(app, "update", lambda: None)
 
+    # Use a fixed weekday so the initial preview does not depend on the test run date
+    app.date_field.value = "2026/12/10"
+    app._on_date_changed(None)
     assert app.preview_gross_text.value == "¥10,100"
 
     # Switch to hours mode and add +1h
@@ -189,3 +192,33 @@ def test_summary_calendar_navigation_day_selection_and_quick_add(tmp_path, monke
     assert app.calendar_month_label.value == "2026年11月"
     assert app.sum_gross_text.value == "¥10,100"
     assert len(app.shift_list_column.controls) == 1
+
+
+def test_holiday_premium_toggle_and_date_autodetect(tmp_path, monkeypatch):
+    page = DummyPage()
+    store = ShiftStore(tmp_path / "shifts.json")
+    app = SalaryCalculatorApp(page, store=store)  # type: ignore[arg-type]
+    monkeypatch.setattr(app, "update", lambda: None)
+
+    # Saturday auto-enables holiday premium (+25%)
+    app.date_field.value = "2026/12/05"
+    app._on_date_changed(None)
+    assert app.holiday_switch.value is True
+    assert app.preview_gross_text.value == "¥12,500"
+    assert app.preview_bonus_text.value == "¥2,400"
+
+    # Weekday disables it again
+    app.date_field.value = "2026/12/10"
+    app._on_date_changed(None)
+    assert app.holiday_switch.value is False
+    assert app.preview_gross_text.value == "¥10,100"
+
+    # Manual toggle for a weekday public holiday
+    app.holiday_switch.value = True
+    app._on_holiday_toggle(None)
+    assert app.preview_gross_text.value == "¥12,500"
+
+    app.note_field.value = "祝日"
+    app._add_current_shift(None)
+    assert app.shifts[0].is_holiday is True
+    assert app.shifts[0].holiday_bonus == 2400
