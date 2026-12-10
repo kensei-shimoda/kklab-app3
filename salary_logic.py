@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import calendar
 import json
 import math
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Literal
@@ -12,6 +14,7 @@ from typing import Literal
 RoundingMode = Literal["floor", "round", "ceil"]
 DEFAULT_WORKPLACE_ID = "default"
 DEFAULT_WORKPLACE_NAME = "メインバイト"
+WEEKDAYS_JA = ["月", "火", "水", "木", "金", "土", "日"]
 
 
 @dataclass
@@ -179,6 +182,7 @@ class ShiftRecord:
     gross_pay: int
     workplace_id: str = DEFAULT_WORKPLACE_ID
     workplace_name: str = DEFAULT_WORKPLACE_NAME
+    shift_date: str = ""
 
     @classmethod
     def from_calculation(
@@ -192,7 +196,13 @@ class ShiftRecord:
         hourly_wage: int,
         workplace_id: str = DEFAULT_WORKPLACE_ID,
         workplace_name: str = DEFAULT_WORKPLACE_NAME,
+        shift_date: str = "",
     ) -> ShiftRecord:
+        resolved_date = shift_date.strip()
+        if not resolved_date:
+            parsed = parse_shift_date(date_label)
+            if parsed is not None:
+                resolved_date = parsed.isoformat()
         return cls(
             id=uuid.uuid4().hex[:8],
             date_label=date_label,
@@ -211,6 +221,7 @@ class ShiftRecord:
             gross_pay=calc.gross_pay,
             workplace_id=workplace_id or DEFAULT_WORKPLACE_ID,
             workplace_name=workplace_name or DEFAULT_WORKPLACE_NAME,
+            shift_date=resolved_date,
         )
 
 
@@ -244,6 +255,117 @@ class WorkplaceSummary:
     total_bonus_pay: int
     total_transport_pay: int
     total_gross_pay: int
+
+
+@dataclass
+class DailyCalendarSummary:
+    """カレンダー1日分のシフト集計。"""
+
+    day: int
+    shift_count: int
+    total_gross_pay: int
+    total_worked_minutes: int
+    shifts: list[ShiftRecord]
+
+
+def format_date_label(target_date: date) -> str:
+    """date を 'MM/DD (曜)' 形式へ整形する。"""
+    return f"{target_date.month:02d}/{target_date.day:02d} ({WEEKDAYS_JA[target_date.weekday()]})"
+
+
+def parse_shift_date(
+    date_label: str,
+    shift_date: str = "",
+    default_year: int | None = None,
+) -> date | None:
+    """シフトの ISO 日付または表示用日付ラベルから date を復元する。"""
+    cleaned_iso = (shift_date or "").strip()
+    if cleaned_iso:
+        try:
+            return date.fromisoformat(cleaned_iso)
+        except ValueError:
+            pass
+
+    text = (date_label or "").strip()
+    if not text:
+        return None
+
+    full_match = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text)
+    if full_match:
+        y, m, d = (int(full_match.group(1)), int(full_match.group(2)), int(full_match.group(3)))
+        try:
+            return date(y, m, d)
+        except ValueError:
+            return None
+
+    short_match = re.search(r"(\d{1,2})/(\d{1,2})", text)
+    if short_match:
+        y = default_year if default_year is not None else datetime.now().year
+        m, d = int(short_match.group(1)), int(short_match.group(2))
+        try:
+            return date(y, m, d)
+        except ValueError:
+            return None
+
+    return None
+
+
+def shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    """(year, month) を delta ヶ月分移動した (year, month) を返す。"""
+    total_months = year * 12 + (month - 1) + delta
+    new_year, zero_month = divmod(total_months, 12)
+    return new_year, zero_month + 1
+
+
+def filter_shifts_for_month(
+    shifts: list[ShiftRecord],
+    year: int,
+    month: int,
+    workplace_id: str = "all",
+    default_year: int | None = None,
+) -> list[ShiftRecord]:
+    """指定した年月（および勤務先）に一致するシフト一覧を返す。"""
+    result: list[ShiftRecord] = []
+    fallback_year = default_year if default_year is not None else year
+    for shift in shifts:
+        if workplace_id != "all" and shift.workplace_id != workplace_id:
+            continue
+        parsed = parse_shift_date(
+            shift.date_label, shift.shift_date, default_year=fallback_year
+        )
+        if parsed is not None and parsed.year == year and parsed.month == month:
+            result.append(shift)
+    return result
+
+
+def build_month_calendar(
+    shifts: list[ShiftRecord],
+    year: int,
+    month: int,
+    default_year: int | None = None,
+) -> tuple[list[list[date]], dict[int, DailyCalendarSummary]]:
+    """日曜始まりの月間カレンダー週グリッドと日別集計マップを返す。"""
+    weeks = calendar.Calendar(firstweekday=calendar.SUNDAY).monthdatescalendar(year, month)
+    grouped: dict[int, list[ShiftRecord]] = {}
+    fallback_year = default_year if default_year is not None else year
+    for shift in shifts:
+        parsed = parse_shift_date(
+            shift.date_label, shift.shift_date, default_year=fallback_year
+        )
+        if parsed is None or parsed.year != year or parsed.month != month:
+            continue
+        grouped.setdefault(parsed.day, []).append(shift)
+
+    daily_map: dict[int, DailyCalendarSummary] = {}
+    for day, day_shifts in grouped.items():
+        daily_map[day] = DailyCalendarSummary(
+            day=day,
+            shift_count=len(day_shifts),
+            total_gross_pay=sum(s.gross_pay for s in day_shifts),
+            total_worked_minutes=sum(s.worked_minutes for s in day_shifts),
+            shifts=day_shifts,
+        )
+    return weeks, daily_map
 
 
 def parse_hhmm(time_str: str) -> int:

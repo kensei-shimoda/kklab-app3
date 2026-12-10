@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from salary_logic import (
@@ -5,12 +7,17 @@ from salary_logic import (
     SalaryConfig,
     ShiftRecord,
     ShiftStore,
+    build_month_calendar,
     calculate_shift_from_hours,
     calculate_shift_from_times,
     deserialize_app_state,
+    filter_shifts_for_month,
+    format_date_label,
     format_minutes_hm,
     format_yen,
+    parse_shift_date,
     serialize_app_state,
+    shift_month,
     summarize_by_workplace,
     summarize_shifts,
 )
@@ -262,3 +269,66 @@ def test_workplaces_persist_and_summarize_by_workplace():
     assert by_name["カフェ"].total_gross_pay == cafe_shift.gross_pay
     assert by_name[main_wp.name].shift_count == 1
     assert by_name[main_wp.name].total_gross_pay == main_shift.gross_pay
+
+
+def test_parse_shift_date_and_month_helpers():
+    assert parse_shift_date("12/10 (木)", "2026-12-10") == date(2026, 12, 10)
+    assert parse_shift_date("2025/03/05 (水)") == date(2025, 3, 5)
+    assert parse_shift_date("04/15 (火)", default_year=2026) == date(2026, 4, 15)
+    assert parse_shift_date("invalid") is None
+    assert format_date_label(date(2026, 12, 10)) == "12/10 (木)"
+    assert shift_month(2026, 12, 1) == (2027, 1)
+    assert shift_month(2026, 1, -1) == (2025, 12)
+
+
+def test_build_month_calendar_and_filter():
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=0)
+    c1 = calculate_shift_from_times("09:00", "13:00", break_minutes=0, config=cfg)  # 4000
+    c2 = calculate_shift_from_times("14:00", "17:00", break_minutes=0, config=cfg)  # 3000
+
+    s1 = ShiftRecord.from_calculation(
+        c1,
+        date_label="12/10 (木)",
+        note="午前",
+        start_time="09:00",
+        end_time="13:00",
+        hourly_wage=1000,
+        workplace_id="wp1",
+        workplace_name="A",
+        shift_date="2026-12-10",
+    )
+    s2 = ShiftRecord.from_calculation(
+        c2,
+        date_label="12/10 (木)",
+        note="午後",
+        start_time="14:00",
+        end_time="17:00",
+        hourly_wage=1000,
+        workplace_id="wp2",
+        workplace_name="B",
+        shift_date="2026-12-10",
+    )
+    s_nov = ShiftRecord.from_calculation(
+        c1,
+        date_label="11/25 (水)",
+        note="先月",
+        start_time="09:00",
+        end_time="13:00",
+        hourly_wage=1000,
+        workplace_id="wp1",
+        workplace_name="A",
+        shift_date="2026-11-25",
+    )
+
+    dec_all = filter_shifts_for_month([s1, s2, s_nov], 2026, 12)
+    assert len(dec_all) == 2
+    dec_wp1 = filter_shifts_for_month([s1, s2, s_nov], 2026, 12, workplace_id="wp1")
+    assert len(dec_wp1) == 1
+
+    weeks, daily_map = build_month_calendar(dec_all, 2026, 12)
+    assert all(len(w) == 7 for w in weeks)
+    assert weeks[0][0].weekday() == 6  # Sunday start
+    assert 10 in daily_map
+    assert daily_map[10].shift_count == 2
+    assert daily_map[10].total_gross_pay == 7000
+    assert 25 not in daily_map

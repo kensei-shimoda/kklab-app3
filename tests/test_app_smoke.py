@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date
 from types import SimpleNamespace
 
 import flet as ft
@@ -138,3 +139,53 @@ def test_web_storage_save_and_load(monkeypatch):
     handler, args = page.tasks[0]
     asyncio.run(handler(*args))
     assert "1500" in storage[WEB_STORAGE_KEY]
+
+
+def test_summary_calendar_navigation_day_selection_and_quick_add(tmp_path, monkeypatch):
+    page = DummyPage()
+    store = ShiftStore(tmp_path / "shifts.json")
+    app = SalaryCalculatorApp(page, store=store)  # type: ignore[arg-type]
+    monkeypatch.setattr(app, "update", lambda: None)
+
+    # Add two shifts on 2026-12-10 and one on 2026-11-20
+    app.date_field.value = "2026/12/10"
+    app.note_field.value = "昼"
+    app._add_current_shift(None)
+
+    app.note_field.value = "夜"
+    app._add_current_shift(None)
+
+    app.date_field.value = "2026/11/20"
+    app.note_field.value = "先月分"
+    app._add_current_shift(None)
+
+    # Navigate to 2026-12
+    app.summary_year = 2026
+    app.summary_month = 12
+    app.selected_calendar_date = None
+    app._refresh_summary(update_ui=False)
+
+    assert app.calendar_month_label.value == "2026年12月"
+    assert app.sum_gross_text.value == "¥20,200"
+    assert app.sum_days_text.value == "1日"
+    assert len(app.shift_list_column.controls) == 2
+
+    # Select 2026-12-15 (empty day) -> list shows empty state, then select 2026-12-10 -> 2 shifts
+    app._select_calendar_day(date(2026, 12, 15))
+    assert "12月15日" in app.shift_list_header_text.value
+    assert app.clear_day_filter_btn.visible is True
+
+    app._select_calendar_day(date(2026, 12, 10))
+    assert "12月10日" in app.shift_list_header_text.value
+    assert len(app.shift_list_column.controls) == 2
+
+    # Clicking '+' button pre-fills selected date and switches to tab 0
+    app._add_shift_from_calendar(None)
+    assert app.date_field.value == "12/10 (木)"
+    assert app.tabs.selected_index == 0
+
+    # Navigate to previous month (2026-11)
+    app._change_calendar_month(-1)
+    assert app.calendar_month_label.value == "2026年11月"
+    assert app.sum_gross_text.value == "¥10,100"
+    assert len(app.shift_list_column.controls) == 1
