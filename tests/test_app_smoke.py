@@ -211,9 +211,10 @@ def test_holiday_premium_toggle_and_date_autodetect(tmp_path, monkeypatch):
     assert app.holiday_switch.value is True
     assert app.preview_gross_text.value == "¥10,100"  # bonus amount still 0
 
-    # Set +200 yen/h
-    app.holiday_rate_dropdown.value = "200"
-    app._on_holiday_rate_changed(SimpleNamespace(control=app.holiday_rate_dropdown))
+    # Set +200 yen/h on active workplace (workplace-based setting)
+    app.config.holiday_hourly_bonus = 200
+    app.config.get_active_workplace().holiday_hourly_bonus = 200
+    app._recalculate_preview(update_ui=False)
     assert app.preview_gross_text.value == "¥11,700"  # 8h*200=1600
     assert app.preview_bonus_text.value == "¥1,600"
 

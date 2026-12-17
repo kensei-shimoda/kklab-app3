@@ -170,9 +170,7 @@ class SalaryCalculatorApp(ft.Container):
         self.wage_field.value = str(active_wp.hourly_wage)
         self.transport_field.value = str(active_wp.default_transport)
         self.deduction_slider.value = self.config.deduction_rate
-        holiday_yen = max(0, int(getattr(self.config, "holiday_hourly_bonus", 0) or 0))
-        self.holiday_rate_dropdown.options = self._holiday_rate_options(holiday_yen)
-        self.holiday_rate_dropdown.value = str(holiday_yen)
+
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
@@ -259,15 +257,6 @@ class SalaryCalculatorApp(ft.Container):
             ],
         )
 
-    def _holiday_rate_options(self, current_yen: int) -> list[ft.dropdown.Option]:
-        presets = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
-        options = [
-            ft.dropdown.Option(key=str(v), text=("なし" if v == 0 else f"+{v}円/時"))
-            for v in presets
-        ]
-        if current_yen not in presets:
-            options.append(ft.dropdown.Option(key=str(current_yen), text=f"+{current_yen}円/時"))
-        return options
 
     def _build_shift_view(self) -> ft.Container:
         self.workplace_chips_row = ft.Row(wrap=True, spacing=6)
@@ -513,15 +502,6 @@ class SalaryCalculatorApp(ft.Container):
             active_color=ACCENT_ORANGE,
             on_change=self._on_holiday_toggle,
         )
-        holiday_yen = max(0, int(getattr(self.config, "holiday_hourly_bonus", 0) or 0))
-        self.holiday_rate_dropdown = ft.Dropdown(
-            label="土日祝加給",
-            value=str(holiday_yen),
-            width=140,
-            dense=True,
-            options=self._holiday_rate_options(holiday_yen),
-            on_select=self._on_holiday_rate_changed,
-        )
         self.note_field = ft.TextField(
             label="メモ (例: 通常シフト)",
             value="",
@@ -541,11 +521,7 @@ class SalaryCalculatorApp(ft.Container):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[self.date_field, date_picker_button],
                     ),
-                    ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[self.holiday_switch, self.holiday_rate_dropdown],
-                    ),
+                    self.holiday_switch,
                     self.note_field,
                 ],
             ),
@@ -987,16 +963,6 @@ class SalaryCalculatorApp(ft.Container):
     def _on_holiday_toggle(self, _) -> None:
         self._recalculate_preview()
 
-    def _on_holiday_rate_changed(self, e) -> None:
-        try:
-            yen = int(float(e.control.value))
-        except (TypeError, ValueError):
-            yen = 0
-        self.config.holiday_hourly_bonus = max(0, min(500, yen))
-        active_wp = self.config.get_active_workplace()
-        active_wp.holiday_hourly_bonus = self.config.holiday_hourly_bonus
-        self._save_state()
-        self._recalculate_preview()
 
     def _open_date_picker(self, _) -> None:
         current = self._resolve_shift_date(self.date_field.value or "") or date.today()
@@ -1058,7 +1024,6 @@ class SalaryCalculatorApp(ft.Container):
         wp = self.config.set_active_workplace(workplace_id)
         self.wage_field.value = str(wp.hourly_wage)
         self.transport_field.value = str(wp.default_transport)
-        self.holiday_rate_dropdown.value = str(max(0, int(getattr(wp, "holiday_hourly_bonus", 0) or 0)))
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._save_state()
@@ -1078,7 +1043,6 @@ class SalaryCalculatorApp(ft.Container):
         wp = self.config.add_workplace(name, hourly_wage, default_transport, night_rate_bonus, holiday_hourly_bonus)
         self.wage_field.value = str(wp.hourly_wage)
         self.transport_field.value = str(wp.default_transport)
-        self.holiday_rate_dropdown.value = str(max(0, int(getattr(wp, "holiday_hourly_bonus", 0) or 0)))
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
@@ -1181,7 +1145,6 @@ class SalaryCalculatorApp(ft.Container):
                 if self.config.active_workplace_id == workplace.id:
                     self.wage_field.value = str(wage)
                     self.transport_field.value = str(transport)
-                    self.holiday_rate_dropdown.value = str(holiday_bonus)
                     self.config.holiday_hourly_bonus = holiday_bonus
                     self.config.night_rate_bonus = night_rate
                 self._refresh_workplace_ui()
