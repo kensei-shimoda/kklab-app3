@@ -334,7 +334,7 @@ class SalaryCalculatorApp(ft.Container):
             spacing=6,
             controls=[
                 make_chip(f"¥{w:,}", self._set_wage_preset, data=w)
-                for w in (1100, 1200, 1300, 1500, 1800)
+                for w in (1121, 1150, 1195, 1200)
             ],
         )
 
