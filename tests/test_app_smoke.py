@@ -200,14 +200,22 @@ def test_holiday_premium_toggle_and_date_autodetect(tmp_path, monkeypatch):
     app = SalaryCalculatorApp(page, store=store)  # type: ignore[arg-type]
     monkeypatch.setattr(app, "update", lambda: None)
 
-    # Saturday auto-enables holiday premium (+25%)
+    # default is 0 yen
+    assert app.config.holiday_hourly_bonus == 0
+
+    # Saturday auto-enables holiday flag
     app.date_field.value = "2026/12/05"
     app._on_date_changed(None)
     assert app.holiday_switch.value is True
-    assert app.preview_gross_text.value == "¥12,500"
-    assert app.preview_bonus_text.value == "¥2,400"
+    assert app.preview_gross_text.value == "¥10,100"  # bonus amount still 0
 
-    # Weekday disables it again
+    # Set +200 yen/h
+    app.holiday_rate_dropdown.value = "200"
+    app._on_holiday_rate_changed(SimpleNamespace(control=app.holiday_rate_dropdown))
+    assert app.preview_gross_text.value == "¥11,700"  # 8h*200=1600
+    assert app.preview_bonus_text.value == "¥1,600"
+
+    # Weekday disables flag again (but rate remains)
     app.date_field.value = "2026/12/10"
     app._on_date_changed(None)
     assert app.holiday_switch.value is False
@@ -216,9 +224,9 @@ def test_holiday_premium_toggle_and_date_autodetect(tmp_path, monkeypatch):
     # Manual toggle for a weekday public holiday
     app.holiday_switch.value = True
     app._on_holiday_toggle(None)
-    assert app.preview_gross_text.value == "¥12,500"
+    assert app.preview_gross_text.value == "¥11,700"
 
     app.note_field.value = "祝日"
     app._add_current_shift(None)
     assert app.shifts[0].is_holiday is True
-    assert app.shifts[0].holiday_bonus == 2400
+    assert app.shifts[0].holiday_bonus == 1600

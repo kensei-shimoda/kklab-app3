@@ -20,6 +20,7 @@ from salary_logic import (
     format_date_label,
     format_minutes_hm,
     format_yen,
+    is_holiday_or_weekend,
     is_weekend,
     parse_shift_date,
     serialize_app_state,
@@ -169,9 +170,9 @@ class SalaryCalculatorApp(ft.Container):
         self.wage_field.value = str(active_wp.hourly_wage)
         self.transport_field.value = str(active_wp.default_transport)
         self.deduction_slider.value = self.config.deduction_rate
-        holiday_pct = int(round(self.config.holiday_rate_bonus * 100))
-        self.holiday_rate_dropdown.options = self._holiday_rate_options(holiday_pct)
-        self.holiday_rate_dropdown.value = str(holiday_pct)
+        holiday_yen = max(0, int(getattr(self.config, "holiday_hourly_bonus", 0) or 0))
+        self.holiday_rate_dropdown.options = self._holiday_rate_options(holiday_yen)
+        self.holiday_rate_dropdown.value = str(holiday_yen)
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
@@ -258,16 +259,14 @@ class SalaryCalculatorApp(ft.Container):
             ],
         )
 
-    def _holiday_rate_options(self, current_pct: int) -> list[ft.dropdown.Option]:
-        presets = {0: "なし", 25: "+25%", 35: "+35%"}
+    def _holiday_rate_options(self, current_yen: int) -> list[ft.dropdown.Option]:
+        presets = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
         options = [
-            ft.dropdown.Option(key=str(pct), text=text)
-            for pct, text in presets.items()
+            ft.dropdown.Option(key=str(v), text=("なし" if v == 0 else f"+{v}円/時"))
+            for v in presets
         ]
-        if current_pct not in presets:
-            options.append(
-                ft.dropdown.Option(key=str(current_pct), text=f"+{current_pct}%")
-            )
+        if current_yen not in presets:
+            options.append(ft.dropdown.Option(key=str(current_yen), text=f"+{current_yen}円/時"))
         return options
 
     def _build_shift_view(self) -> ft.Container:
@@ -454,6 +453,7 @@ class SalaryCalculatorApp(ft.Container):
         self.preview_worked_text = ft.Text("-", size=14, weight=ft.FontWeight.BOLD)
         self.preview_base_text = ft.Text("-", size=14, weight=ft.FontWeight.BOLD)
         self.preview_bonus_text = ft.Text("-", size=14, weight=ft.FontWeight.BOLD)
+        self.preview_bonus_detail_text = ft.Text("", size=11, color=TEXT_MUTED)
         self.preview_error_text = ft.Text("", size=12, color=ft.Colors.RED_300, visible=False)
 
         preview_card = ft.Container(
@@ -487,6 +487,7 @@ class SalaryCalculatorApp(ft.Container):
                             make_stat_tile("残業/深夜/休日", self.preview_bonus_text, ACCENT_ORANGE),
                         ],
                     ),
+                    self.preview_bonus_detail_text,
                 ],
             ),
         )
@@ -508,17 +509,17 @@ class SalaryCalculatorApp(ft.Container):
         )
         self.holiday_switch = ft.Switch(
             label="土日祝 加給",
-            value=is_weekend(self._draft_shift_date or date.today()),
+            value=is_holiday_or_weekend(self._draft_shift_date or date.today()),
             active_color=ACCENT_ORANGE,
             on_change=self._on_holiday_toggle,
         )
-        holiday_pct = int(round(self.config.holiday_rate_bonus * 100))
+        holiday_yen = max(0, int(getattr(self.config, "holiday_hourly_bonus", 0) or 0))
         self.holiday_rate_dropdown = ft.Dropdown(
-            label="休日割増",
-            value=str(holiday_pct),
-            width=120,
+            label="土日祝加給",
+            value=str(holiday_yen),
+            width=140,
             dense=True,
-            options=self._holiday_rate_options(holiday_pct),
+            options=self._holiday_rate_options(holiday_yen),
             on_select=self._on_holiday_rate_changed,
         )
         self.note_field = ft.TextField(
@@ -977,7 +978,7 @@ class SalaryCalculatorApp(ft.Container):
     def _sync_holiday_from_date(self) -> None:
         resolved = self._resolve_shift_date(self.date_field.value or "")
         if resolved is not None:
-            self.holiday_switch.value = is_weekend(resolved)
+            self.holiday_switch.value = is_holiday_or_weekend(resolved)
 
     def _on_date_changed(self, _) -> None:
         self._sync_holiday_from_date()
@@ -988,10 +989,10 @@ class SalaryCalculatorApp(ft.Container):
 
     def _on_holiday_rate_changed(self, e) -> None:
         try:
-            pct = float(e.control.value)
+            yen = int(float(e.control.value))
         except (TypeError, ValueError):
-            pct = 0.0
-        self.config.holiday_rate_bonus = max(0.0, pct) / 100.0
+            yen = 0
+        self.config.holiday_hourly_bonus = max(0, min(500, yen))
         self._save_state()
         self._recalculate_preview()
 
@@ -1261,6 +1262,7 @@ class SalaryCalculatorApp(ft.Container):
         self._refresh_workplace_ui()
 
         is_holiday = bool(self.holiday_switch.value)
+        shift_date = self._resolve_shift_date(self.date_field.value or "")
 
         try:
             if self.input_mode == "time":
@@ -1272,6 +1274,7 @@ class SalaryCalculatorApp(ft.Container):
                     transport_pay=transport,
                     config=self.config,
                     is_holiday=is_holiday,
+                    shift_date=shift_date,
                 )
             else:
                 hours = self._parse_float(self.hours_field.value, 0.0)
@@ -1296,8 +1299,12 @@ class SalaryCalculatorApp(ft.Container):
                 self.preview_net_text.value = f"交通費 {format_yen(calc.transport_pay)} 込"
             self.preview_worked_text.value = format_minutes_hm(calc.worked_minutes)
             self.preview_base_text.value = format_yen(calc.base_pay)
-            self.preview_bonus_text.value = format_yen(
-                calc.overtime_bonus + calc.night_bonus + calc.holiday_bonus
+            bonus_total = calc.overtime_bonus + calc.night_bonus + calc.holiday_bonus
+            self.preview_bonus_text.value = format_yen(bonus_total)
+            self.preview_bonus_detail_text.value = (
+                f"内訳  残業 {format_yen(calc.overtime_bonus)} / "
+                f"深夜 {format_yen(calc.night_bonus)} / "
+                f"土日祝 {format_yen(calc.holiday_bonus)}"
             )
         except ValueError as err:
             self.latest_calc = None
@@ -1308,6 +1315,7 @@ class SalaryCalculatorApp(ft.Container):
             self.preview_worked_text.value = "-"
             self.preview_base_text.value = "-"
             self.preview_bonus_text.value = "-"
+            self.preview_bonus_detail_text.value = ""
 
         if update_ui:
             self.update()

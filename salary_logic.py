@@ -6,7 +6,7 @@ import math
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Literal
@@ -37,7 +37,8 @@ class SalaryConfig:
     night_rate_bonus: float = 0.25  # 22:00〜05:00 に追加される割増率
     night_start_hour: int = 22
     night_end_hour: int = 5
-    holiday_rate_bonus: float = 0.25  # 土日祝に追加される割増率
+    holiday_rate_bonus: float = 0.0  # 旧設定(後方互換: %)
+    holiday_hourly_bonus: int = 0  # 土日祝の時給加給額(円/時)
     default_transport: int = 500
     deduction_rate: float = 0.0  # 控除率(%) 0〜50
     rounding_mode: RoundingMode = "floor"
@@ -280,8 +281,160 @@ def format_date_label(target_date: date) -> str:
     return f"{target_date.month:02d}/{target_date.day:02d} ({WEEKDAYS_JA[target_date.weekday()]})"
 
 
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """month の第n weekday(0=Mon) を返す。"""
+    first = date(year, month, 1)
+    delta = (weekday - first.weekday()) % 7
+    return date(year, month, 1 + delta + 7 * (n - 1))
+
+
+def _vernal_equinox_day(year: int) -> int:
+    # 1980-2099 有効
+    return int(20.8431 + 0.242194 * (year - 1980) - ((year - 1980) // 4))
+
+
+def _autumn_equinox_day(year: int) -> int:
+    # 1980-2099 有効
+    return int(23.2488 + 0.242194 * (year - 1980) - ((year - 1980) // 4))
+
+
+def _national_holidays(year: int) -> set[date]:
+    """日本の国民の祝日（振替休日・国民の休日を除く固定/法則ベース）を返す。"""
+    holidays: set[date] = set()
+
+    def add(m: int, d: int) -> None:
+        try:
+            holidays.add(date(year, m, d))
+        except ValueError:
+            pass
+
+    # 固定祝日
+    add(1, 1)   # 元日
+    add(2, 11)  # 建国記念の日
+    add(2, 23)  # 天皇誕生日 (2020-)
+    if 1989 <= year <= 2018:
+        add(12, 23)
+    add(4, 29)  # 昭和の日
+    add(5, 3)   # 憲法記念日
+    add(5, 4)   # みどりの日
+    add(5, 5)   # こどもの日
+    add(8, 11)  # 山の日 (2016-, 2020/2021は移動)
+    add(11, 3)  # 文化の日
+    add(11, 23) # 勤労感謝の日
+
+    # ハッピーマンデー
+    holidays.add(_nth_weekday(year, 1, 0, 2))   # 成人の日
+    if year >= 2003:
+        # 海の日: 2020/2021は五輪で移動
+        if year == 2020:
+            add(7, 23)
+        elif year == 2021:
+            add(7, 22)
+        else:
+            holidays.add(_nth_weekday(year, 7, 0, 3))
+    if year >= 2003:
+        holidays.add(_nth_weekday(year, 9, 0, 3))  # 敬老の日
+    if year >= 2020:
+        # スポーツの日: 2020/2021は五輪で移動
+        if year == 2020:
+            add(7, 24)
+        elif year == 2021:
+            add(7, 23)
+        else:
+            holidays.add(_nth_weekday(year, 10, 0, 2))
+    elif year >= 2000:
+        holidays.add(_nth_weekday(year, 10, 0, 2))  # 体育の日
+
+    # 春分・秋分
+    add(3, _vernal_equinox_day(year))
+    add(9, _autumn_equinox_day(year))
+
+    # 2020/2021 山の日移動
+    if year == 2020:
+        holidays.discard(date(2020, 8, 11))
+        add(8, 10)
+    if year == 2021:
+        holidays.discard(date(2021, 8, 11))
+        add(8, 8)
+
+    # 2019 特例（皇位継承）
+    if year == 2019:
+        add(5, 1)
+        add(5, 2)
+        add(10, 22)
+
+    return holidays
+
+
+def is_japanese_holiday(target_date: date) -> bool:
+    """日本の祝日（振替休日・国民の休日を含む）かどうかを返す。"""
+    year = target_date.year
+    # 前後年も計算（年またぎの振替・国民の休日判定のため）
+    base: set[date] = set()
+    for y in (year - 1, year, year + 1):
+        base |= _national_holidays(y)
+
+    # 振替休日: 日曜の祝日 -> 次の「祝日でない日」まで繰り下げ（2007-の法則を一般適用）
+    substitutes: set[date] = set()
+    for h in sorted(base):
+        if h.weekday() == 6:  # Sunday
+            d = h + timedelta(days=1)
+            while d in base or d in substitutes:
+                d += timedelta(days=1)
+            substitutes.add(d)
+
+    all_holidays = base | substitutes
+
+    # 国民の休日: 祝日に挟まれた平日（1985-）
+    citizens: set[date] = set()
+    for h in list(all_holidays):
+        d = h + timedelta(days=2)
+        if d in all_holidays:
+            mid = h + timedelta(days=1)
+            if mid.weekday() != 6 and mid not in all_holidays:
+                citizens.add(mid)
+    all_holidays |= citizens
+
+    return target_date in all_holidays
+
+
+def is_holiday_or_weekend(target_date: date) -> bool:
+    """土日または日本の祝日（振替休日含む）ならTrue。"""
+    return is_weekend(target_date) or is_japanese_holiday(target_date)
+
+
+def holiday_minutes_in_span(start_dt: datetime, end_dt: datetime, break_minutes: int, night_start_hour: int, night_end_hour: int) -> int:
+    """休憩(昼優先)を差し引いた実働のうち土日祝に該当する分数を返す。"""
+    if end_dt <= start_dt:
+        end_dt = end_dt + timedelta(days=1)
+    minutes_timeline: list[datetime] = []
+    cur = start_dt
+    while cur < end_dt:
+        minutes_timeline.append(cur)
+        cur += timedelta(minutes=1)
+    day_indices = [i for i, dt in enumerate(minutes_timeline) if not _is_night_minute(dt.hour * 60 + dt.minute, night_start_hour, night_end_hour)]
+    night_indices = [i for i, dt in enumerate(minutes_timeline) if _is_night_minute(dt.hour * 60 + dt.minute, night_start_hour, night_end_hour)]
+    excluded: set[int] = set()
+    remaining = max(0, int(break_minutes))
+    for idx in day_indices:
+        if remaining <= 0:
+            break
+        excluded.add(idx); remaining -= 1
+    for idx in night_indices:
+        if remaining <= 0:
+            break
+        excluded.add(idx); remaining -= 1
+    count = 0
+    for i, dt in enumerate(minutes_timeline):
+        if i in excluded:
+            continue
+        if is_holiday_or_weekend(dt.date()):
+            count += 1
+    return count
+
+
 def is_weekend(target_date: date) -> bool:
-    """土日かどうかを返す（休日加給の自動判定用）。"""
+    """土日かどうかを返す。"""
     return target_date.weekday() >= 5
 
 
@@ -438,6 +591,7 @@ def _build_calculation(
     overtime_minutes: int,
     night_minutes: int,
     night_overtime_minutes: int,
+    holiday_minutes: int = 0,
     hourly_wage: int,
     transport_pay: int,
     config: SalaryConfig,
@@ -451,6 +605,10 @@ def _build_calculation(
     overtime_extra_ratio = max(0.0, config.overtime_rate - 1.0)
     night_extra_ratio = max(0.0, config.night_rate_bonus)
     holiday_extra_ratio = max(0.0, config.holiday_rate_bonus)
+    holiday_hourly_bonus = max(0, int(getattr(config, "holiday_hourly_bonus", 0) or 0))
+
+    # 後方互換: is_holiday=True かつ holiday_minutes未指定なら全実働を対象
+    effective_holiday_minutes = worked_minutes if (is_holiday and holiday_minutes == 0) else min(max(0, holiday_minutes), worked_minutes)
 
     base_pay = _apply_rounding(worked_minutes * per_minute, config.rounding_mode)
     overtime_bonus = _apply_rounding(
@@ -459,13 +617,15 @@ def _build_calculation(
     night_bonus = _apply_rounding(
         night_minutes * per_minute * night_extra_ratio, config.rounding_mode
     )
-    holiday_bonus = (
-        _apply_rounding(
-            worked_minutes * per_minute * holiday_extra_ratio, config.rounding_mode
+    if holiday_hourly_bonus > 0:
+        holiday_bonus = _apply_rounding(
+            effective_holiday_minutes * (holiday_hourly_bonus / 60.0), config.rounding_mode
         )
-        if is_holiday
-        else 0
-    )
+    else:
+        # 旧設定(%)の後方互換
+        holiday_bonus = _apply_rounding(
+            effective_holiday_minutes * per_minute * holiday_extra_ratio, config.rounding_mode
+        )
 
     gross_pay = base_pay + overtime_bonus + night_bonus + holiday_bonus + transport_pay
     deduction_rate = min(max(config.deduction_rate, 0.0), 50.0) / 100.0
@@ -501,8 +661,9 @@ def calculate_shift_from_times(
     transport_pay: int | None = None,
     config: SalaryConfig | None = None,
     is_holiday: bool = False,
+    shift_date: date | None = None,
 ) -> ShiftCalculation:
-    """開始時刻・終了時刻（日跨ぎ対応）から休憩・残業・深夜割増を含めて給与計算する。"""
+    """開始時刻・終了時刻（日跨ぎ対応）から休憩・残業・深夜割増・土日祝加給を含めて給与計算する。"""
     cfg = config or SalaryConfig()
     wage = cfg.hourly_wage if hourly_wage is None else hourly_wage
     transport = cfg.default_transport if transport_pay is None else transport_pay
@@ -554,15 +715,23 @@ def calculate_shift_from_times(
     overtime_minutes = 0
     night_minutes = 0
     night_overtime_minutes = 0
-    for worked_idx, m in enumerate(worked_minutes_list):
-        is_night = _is_night_minute(m, cfg.night_start_hour, cfg.night_end_hour)
+    holiday_minutes = 0
+    base_date = shift_date
+    start_dt = datetime.combine(base_date or date(2000, 1, 1), datetime.min.time()) + timedelta(minutes=start_min)
+    for worked_idx, offset in enumerate(worked_minutes_list):
+        minute_dt = start_dt + timedelta(minutes=(offset - start_min))
+        actual_date = minute_dt.date() if base_date is not None else None
+        is_night = _is_night_minute(offset, cfg.night_start_hour, cfg.night_end_hour)
         is_overtime = worked_idx >= cfg.overtime_threshold_minutes
+        is_holiday_minute = bool(is_holiday) or (actual_date is not None and is_holiday_or_weekend(actual_date))
         if is_night:
             night_minutes += 1
         if is_overtime:
             overtime_minutes += 1
         if is_night and is_overtime:
             night_overtime_minutes += 1
+        if is_holiday_minute:
+            holiday_minutes += 1
 
     return _build_calculation(
         total_span_minutes=total_span,
@@ -571,10 +740,11 @@ def calculate_shift_from_times(
         overtime_minutes=overtime_minutes,
         night_minutes=night_minutes,
         night_overtime_minutes=night_overtime_minutes,
+        holiday_minutes=holiday_minutes,
         hourly_wage=wage,
         transport_pay=transport,
         config=cfg,
-        is_holiday=is_holiday,
+        is_holiday=(holiday_minutes > 0),
     )
 
 
@@ -605,6 +775,7 @@ def calculate_shift_from_hours(
     night_minutes = min(worked_minutes, round(night_hours * 60))
     overtime_minutes = max(0, worked_minutes - cfg.overtime_threshold_minutes)
     night_overtime_minutes = min(overtime_minutes, night_minutes)
+    holiday_minutes = worked_minutes if is_holiday else 0
 
     return _build_calculation(
         total_span_minutes=total_minutes,
@@ -613,6 +784,7 @@ def calculate_shift_from_hours(
         overtime_minutes=overtime_minutes,
         night_minutes=night_minutes,
         night_overtime_minutes=night_overtime_minutes,
+        holiday_minutes=holiday_minutes,
         hourly_wage=wage,
         transport_pay=transport,
         config=cfg,
@@ -739,7 +911,8 @@ def deserialize_app_state(raw_text: str) -> tuple[SalaryConfig, list[ShiftRecord
         night_rate_bonus=float(cfg_raw.get("night_rate_bonus", 0.25)),
         night_start_hour=int(cfg_raw.get("night_start_hour", 22)),
         night_end_hour=int(cfg_raw.get("night_end_hour", 5)),
-        holiday_rate_bonus=float(cfg_raw.get("holiday_rate_bonus", 0.25)),
+        holiday_rate_bonus=float(cfg_raw.get("holiday_rate_bonus", 0.0)),
+        holiday_hourly_bonus=max(0, int(cfg_raw.get("holiday_hourly_bonus", 0))),
         default_transport=int(cfg_raw.get("default_transport", 500)),
         deduction_rate=float(cfg_raw.get("deduction_rate", 0.0)),
         rounding_mode=cfg_raw.get("rounding_mode", "floor"),

@@ -15,6 +15,8 @@ from salary_logic import (
     format_date_label,
     format_minutes_hm,
     format_yen,
+    is_holiday_or_weekend,
+    is_japanese_holiday,
     is_weekend,
     parse_shift_date,
     serialize_app_state,
@@ -336,14 +338,15 @@ def test_build_month_calendar_and_filter():
 
 
 def test_holiday_bonus_from_times_and_hours():
-    cfg = SalaryConfig(hourly_wage=1000, default_transport=0, holiday_rate_bonus=0.25)
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=0, holiday_hourly_bonus=250)
 
+    # 2026-12-06 is Sunday -> auto holiday
     res = calculate_shift_from_times(
-        "09:00", "17:00", break_minutes=60, config=cfg, is_holiday=True
+        "09:00", "17:00", break_minutes=60, config=cfg, shift_date=date(2026, 12, 6)
     )
     assert res.worked_minutes == 420
     assert res.base_pay == 7000
-    assert res.holiday_bonus == 1750
+    assert res.holiday_bonus == 1750  # 7h * 250
     assert res.gross_pay == 8750
 
     res_hours = calculate_shift_from_hours(8.0, config=cfg, is_holiday=True)
@@ -355,9 +358,9 @@ def test_holiday_bonus_from_times_and_hours():
 
 
 def test_summary_includes_holiday_bonus():
-    cfg = SalaryConfig(hourly_wage=1000, default_transport=0)
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=0, holiday_hourly_bonus=250)
     calc = calculate_shift_from_times(
-        "09:00", "17:00", break_minutes=0, config=cfg, is_holiday=True
+        "09:00", "17:00", break_minutes=0, config=cfg, shift_date=date(2026, 12, 6)
     )
     record = ShiftRecord.from_calculation(
         calc,
@@ -379,7 +382,7 @@ def test_summary_includes_holiday_bonus():
 
 
 def test_holiday_state_serialization_roundtrip():
-    cfg = SalaryConfig(holiday_rate_bonus=0.35)
+    cfg = SalaryConfig(holiday_hourly_bonus=350)
     calc = calculate_shift_from_hours(
         6.0, hourly_wage=1200, transport_pay=0, config=cfg, is_holiday=True
     )
@@ -395,8 +398,8 @@ def test_holiday_state_serialization_roundtrip():
     )
 
     loaded_cfg, loaded = deserialize_app_state(serialize_app_state(cfg, [record]))
-    assert loaded_cfg.holiday_rate_bonus == 0.35
-    assert loaded[0].holiday_bonus == calc.holiday_bonus == 2520
+    assert loaded_cfg.holiday_hourly_bonus == 350
+    assert loaded[0].holiday_bonus == calc.holiday_bonus == 2100  # 6h * 350
     assert loaded[0].is_holiday is True
 
 
@@ -404,3 +407,49 @@ def test_is_weekend_helper():
     assert is_weekend(date(2026, 12, 5)) is True
     assert is_weekend(date(2026, 12, 6)) is True
     assert is_weekend(date(2026, 12, 10)) is False
+
+
+def test_japanese_holiday_detection_including_substitute():
+    # 2026 dates
+    assert is_japanese_holiday(date(2026, 1, 1)) is True   # 元日
+    assert is_japanese_holiday(date(2026, 2, 23)) is True  # 天皇誕生日
+    assert is_japanese_holiday(date(2026, 5, 6)) is True   # 振替休日(憲法記念日 5/3 Sun -> 5/6)
+    assert is_japanese_holiday(date(2026, 12, 10)) is False # 平日
+    assert is_holiday_or_weekend(date(2026, 5, 6)) is True
+    # weekend but also weekend flag
+    assert is_holiday_or_weekend(date(2026, 12, 6)) is True
+
+
+def test_holiday_night_overlap_and_no_double_count():
+    # 2026-11-23 勤労感謝の日(月・祝) 22:00-翌05:00, break 60
+    # 全時間帯が深夜のため休憩60分は先頭(22:00-22:59)から差し引かれる
+    # 実働: 23:00-23:59(60分・祝日かつ深夜) + 00:00-04:59(300分・翌日平日かつ深夜)
+    cfg = SalaryConfig(hourly_wage=1000, default_transport=0, holiday_hourly_bonus=200, night_rate_bonus=0.25)
+    res = calculate_shift_from_times("22:00", "05:00", break_minutes=60, config=cfg, shift_date=date(2026, 11, 23))
+
+    assert res.worked_minutes == 360
+    assert res.night_minutes == 360
+    assert res.holiday_bonus == 200  # 祝日側の実働60分 * 200/60（休憩分は除外）
+    assert res.night_bonus == 1500   # 360分 * 1000/60 * 0.25
+    # 深夜と土日祝は重複適用(それぞれ加算)されるが、土日祝加給自体は二重計上されない
+    assert res.base_pay == 6000
+    assert res.gross_pay == 6000 + 1500 + 200
+
+
+def test_cross_day_holiday_boundary_and_break_not_paid():
+    # 2026-11-22(日) 20:00 -> 2026-11-23(月祝) 01:00, break 60 in day part (20:00-22:00)
+    # timeline 20:00-01:00 = 300min. day indices 20:00-21:59(120), night 22:00-00:59(180)
+    # break 60 from day => worked: 60min (20:xx/21:xx) on Sunday + 180min night spanning Sun/Mon holiday boundary
+    # worked detail: 21:00-22:00 (60, Sun, day), 22:00-00:00 (120, Sun, night), 00:00-01:00 (60, Mon holiday, night)
+    cfg = SalaryConfig(hourly_wage=1200, default_transport=0, holiday_hourly_bonus=100, night_rate_bonus=0.25)
+    res = calculate_shift_from_times("20:00", "01:00", break_minutes=60, config=cfg, shift_date=date(2026, 11, 22))
+
+    assert res.total_span_minutes == 300
+    assert res.break_minutes == 60
+    assert res.worked_minutes == 240
+    assert res.night_minutes == 180
+    # holiday minutes: 60 (Sun 21:00-22:00) + 120 (Sun 22:00-00:00) + 60 (Mon holiday 00:00-01:00) = 240
+    assert res.holiday_bonus == 400  # 240min * 100/60
+    assert res.night_bonus == 900    # 180min * 1200/60 * 0.25
+    assert res.base_pay == 4800      # 240min * 1200/60
+    assert res.gross_pay == 4800 + 900 + 400
