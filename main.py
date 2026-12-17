@@ -993,6 +993,8 @@ class SalaryCalculatorApp(ft.Container):
         except (TypeError, ValueError):
             yen = 0
         self.config.holiday_hourly_bonus = max(0, min(500, yen))
+        active_wp = self.config.get_active_workplace()
+        active_wp.holiday_hourly_bonus = self.config.holiday_hourly_bonus
         self._save_state()
         self._recalculate_preview()
 
@@ -1027,9 +1029,11 @@ class SalaryCalculatorApp(ft.Container):
         self.header_wage_badge.content.value = (
             f"{active_wp.name} {format_yen(active_wp.hourly_wage)}"
         )
+        holiday_yen = max(0, int(getattr(active_wp, "holiday_hourly_bonus", getattr(self.config, "holiday_hourly_bonus", 0)) or 0))
+        night_pct = int(round(max(0.0, float(getattr(active_wp, "night_rate_bonus", getattr(self.config, "night_rate_bonus", 0.0)))) * 100))
         self.calc_context_label.value = (
             f"給与クイック計算（{active_wp.name}: 時給{format_yen(active_wp.hourly_wage)} / "
-            f"交通費{format_yen(active_wp.default_transport)}）"
+            f"交通費{format_yen(active_wp.default_transport)} / 深夜+{night_pct}% / 土日祝+{holiday_yen}円/h）"
         )
         self.workplace_chips_row.controls = [
             make_chip(
@@ -1054,6 +1058,7 @@ class SalaryCalculatorApp(ft.Container):
         wp = self.config.set_active_workplace(workplace_id)
         self.wage_field.value = str(wp.hourly_wage)
         self.transport_field.value = str(wp.default_transport)
+        self.holiday_rate_dropdown.value = str(max(0, int(getattr(wp, "holiday_hourly_bonus", 0) or 0)))
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._save_state()
@@ -1065,12 +1070,15 @@ class SalaryCalculatorApp(ft.Container):
         name: str,
         hourly_wage: int,
         default_transport: int = 0,
+        night_rate_bonus: float = 0.25,
+        holiday_hourly_bonus: int = 0,
         *,
         update_ui: bool = True,
     ) -> Workplace:
-        wp = self.config.add_workplace(name, hourly_wage, default_transport)
+        wp = self.config.add_workplace(name, hourly_wage, default_transport, night_rate_bonus, holiday_hourly_bonus)
         self.wage_field.value = str(wp.hourly_wage)
         self.transport_field.value = str(wp.default_transport)
+        self.holiday_rate_dropdown.value = str(max(0, int(getattr(wp, "holiday_hourly_bonus", 0) or 0)))
         self._refresh_workplace_ui()
         self._recalculate_preview(update_ui=False)
         self._refresh_summary(update_ui=False)
@@ -1110,6 +1118,28 @@ class SalaryCalculatorApp(ft.Container):
             keyboard_type=ft.KeyboardType.NUMBER,
             dense=True,
         )
+        night_pct_default = int(round((workplace.night_rate_bonus if workplace else self.config.night_rate_bonus) * 100))
+        night_options = [0, 10, 15, 20, 25, 30, 35, 40, 50]
+        night_options_ui = [ft.dropdown.Option(key=str(v), text=f"+{v}%") for v in night_options]
+        if night_pct_default not in night_options:
+            night_options_ui.append(ft.dropdown.Option(key=str(night_pct_default), text=f"+{night_pct_default}%"))
+        night_rate_dropdown = ft.Dropdown(
+            label="深夜加給",
+            value=str(night_pct_default),
+            dense=True,
+            options=night_options_ui,
+        )
+        holiday_default = int(getattr(workplace, "holiday_hourly_bonus", self.config.holiday_hourly_bonus) if workplace else self.config.holiday_hourly_bonus)
+        holiday_opts = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
+        holiday_opts_ui = [ft.dropdown.Option(key=str(v), text=("なし" if v == 0 else f"+{v}円/時")) for v in holiday_opts]
+        if holiday_default not in holiday_opts:
+            holiday_opts_ui.append(ft.dropdown.Option(key=str(holiday_default), text=f"+{holiday_default}円/時"))
+        holiday_bonus_dropdown = ft.Dropdown(
+            label="土日祝加給",
+            value=str(holiday_default),
+            dense=True,
+            options=holiday_opts_ui,
+        )
         error_text = ft.Text("", size=12, color=ft.Colors.RED_300, visible=False)
 
         def on_close(_):
@@ -1119,6 +1149,14 @@ class SalaryCalculatorApp(ft.Container):
             name = (name_field.value or "").strip()
             wage = self._parse_int(wage_field.value, -1)
             transport = self._parse_int(transport_field.value, 0)
+            try:
+                night_rate = max(0.0, float(night_rate_dropdown.value or 0)) / 100.0
+            except (TypeError, ValueError):
+                night_rate = 0.0
+            try:
+                holiday_bonus = max(0, min(500, int(float(holiday_bonus_dropdown.value or 0))))
+            except (TypeError, ValueError):
+                holiday_bonus = 0
             if not name:
                 error_text.value = "勤務先名を入力してください。"
                 error_text.visible = True
@@ -1137,9 +1175,15 @@ class SalaryCalculatorApp(ft.Container):
                     name=name,
                     hourly_wage=wage,
                     default_transport=transport,
+                    night_rate_bonus=night_rate,
+                    holiday_hourly_bonus=holiday_bonus,
                 )
-                self.wage_field.value = str(wage)
-                self.transport_field.value = str(transport)
+                if self.config.active_workplace_id == workplace.id:
+                    self.wage_field.value = str(wage)
+                    self.transport_field.value = str(transport)
+                    self.holiday_rate_dropdown.value = str(holiday_bonus)
+                    self.config.holiday_hourly_bonus = holiday_bonus
+                    self.config.night_rate_bonus = night_rate
                 self._refresh_workplace_ui()
                 self._recalculate_preview(update_ui=False)
                 self._refresh_summary(update_ui=False)
@@ -1147,7 +1191,7 @@ class SalaryCalculatorApp(ft.Container):
                 self.show_toast(f"「{name}」の設定を更新しました。")
                 self.update()
             else:
-                wp = self.add_workplace(name, wage, transport, update_ui=False)
+                wp = self.add_workplace(name, wage, transport, night_rate, holiday_bonus, update_ui=False)
                 self.show_toast(f"勤務先「{wp.name}」(時給{format_yen(wp.hourly_wage)}) を追加しました。")
                 self.update()
 
@@ -1200,8 +1244,8 @@ class SalaryCalculatorApp(ft.Container):
             content=ft.Column(
                 tight=True,
                 spacing=10,
-                width=320,
-                controls=[name_field, wage_field, transport_field, error_text],
+                width=340,
+                controls=[name_field, wage_field, transport_field, night_rate_dropdown, holiday_bonus_dropdown, error_text],
             ),
             actions=actions,
             actions_alignment=ft.MainAxisAlignment.END,
@@ -1259,6 +1303,9 @@ class SalaryCalculatorApp(ft.Container):
             self.config.hourly_wage = wage
         active_wp.default_transport = transport
         self.config.default_transport = transport
+        # 勤務先ごとの加給設定を計算へ反映
+        active_wp.night_rate_bonus = max(0.0, float(getattr(self.config, "night_rate_bonus", 0.0)))
+        active_wp.holiday_hourly_bonus = max(0, int(getattr(self.config, "holiday_hourly_bonus", 0) or 0))
         self._refresh_workplace_ui()
 
         is_holiday = bool(self.holiday_switch.value)

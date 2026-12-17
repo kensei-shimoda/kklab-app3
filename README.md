@@ -71,3 +71,16 @@ uv run pytest -v
   - `salary_logic.py`: `SalaryConfig.holiday_rate_bonus`（休日割増率）、`ShiftCalculation.holiday_bonus`、`ShiftRecord.holiday_bonus` / `is_holiday` を追加。`calculate_shift_from_times` / `calculate_shift_from_hours` に `is_holiday` 引数を追加し、休日割増を総支給・控除対象に反映。月間・勤務先別集計の割増手当にも休日分を合算。`is_weekend` ヘルパーと保存データの後方互換デフォルトを追加。
   - `main.py`: かんたん給料タブの先頭に日付・メモ・休日加給設定のカードを移動。日付変更時の土日自動判定、`ft.DatePicker` によるカレンダー選択、休日加給スイッチと割増率ドロップダウンを追加。プレビューと月間一覧・CSVの割増表示に休日分を反映。
   - `tests/test_salary_logic.py`, `tests/test_app_smoke.py`: 休日加給の計算・集計・保存復元、土日自動判定と手動トグルのテストを追加。
+
+### 2026-12-17: 勤務先ごとの加給設定に対応
+
+- **改善のきっかけとなった課題**:
+  土日祝/深夜の加給条件が勤務先によって異なるため、勤務先を登録・編集するときに加給も設定したいという要望があった。
+- **ユーザーの意図や考え**:
+  ユーザー発言は「勤務先を登録するときに加給を設定できるようにしたい」。勤務先ごとに加給条件を持てるようにする意図として記録する。
+- **改善した理由**:
+  既存の勤務先追加/編集ダイアログと `Workplace` 設定を拡張し、勤務先ごとに深夜加給率・土日祝加給（円/時）を保存して選択時に計算へ反映する形にした。既存の全体設定/保存データとの後方互換を維持する。
+- **変更内容**:
+  - `salary_logic.py`: `Workplace` に `night_rate_bonus` / `holiday_hourly_bonus` を追加。勤務先追加・更新・選択・保存復元で加給設定を保持/反映。
+  - `main.py`: 勤務先追加/編集ダイアログに「深夜加給」「土日祝加給」の設定欄を追加。勤務先切替時に加給設定をUI/計算へ同期。
+  - `tests/test_salary_logic.py`, `tests/test_app_smoke.py`: 勤務先ごとの加給設定を確認するテストを更新。

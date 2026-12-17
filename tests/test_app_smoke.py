@@ -70,11 +70,13 @@ def test_app_can_add_and_switch_workplaces(tmp_path, monkeypatch):
     app = SalaryCalculatorApp(page, store=store)  # type: ignore[arg-type]
     monkeypatch.setattr(app, "update", lambda: None)
 
-    cafe = app.add_workplace("カフェ", 1500, 300)
+    cafe = app.add_workplace("カフェ", 1500, 300, 0.30, 200)
     assert len(app.config.workplaces) == 2
     assert app.config.active_workplace_id == cafe.id
     assert app.wage_field.value == "1500"
     assert app.transport_field.value == "300"
+    assert cafe.night_rate_bonus == 0.30
+    assert cafe.holiday_hourly_bonus == 200
     assert any(
         "カフェ" in chip.content.value for chip in app.workplace_chips_row.controls
     )

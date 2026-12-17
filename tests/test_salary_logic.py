@@ -204,17 +204,23 @@ def test_workplace_add_update_select_and_remove():
     cfg = SalaryConfig(hourly_wage=1200, default_transport=500)
     assert len(cfg.workplaces) == 1
 
-    cafe = cfg.add_workplace("カフェ", 1500, 300)
+    cafe = cfg.add_workplace("カフェ", 1500, 300, night_rate_bonus=0.30, holiday_hourly_bonus=200)
     assert cfg.active_workplace_id == cafe.id
     assert cfg.get_active_workplace().name == "カフェ"
     assert cfg.hourly_wage == 1500
     assert cfg.default_transport == 300
+    assert cfg.get_active_workplace().night_rate_bonus == 0.30
+    assert cfg.get_active_workplace().holiday_hourly_bonus == 200
+    assert cfg.night_rate_bonus == 0.30
+    assert cfg.holiday_hourly_bonus == 200
 
-    cfg.update_workplace(cafe.id, name="カフェ駅前", hourly_wage=1600, default_transport=400)
+    cfg.update_workplace(cafe.id, name="カフェ駅前", hourly_wage=1600, default_transport=400, night_rate_bonus=0.25, holiday_hourly_bonus=350)
     updated = cfg.get_active_workplace()
     assert updated.name == "カフェ駅前"
     assert updated.hourly_wage == 1600
     assert updated.default_transport == 400
+    assert updated.night_rate_bonus == 0.25
+    assert updated.holiday_hourly_bonus == 350
     assert cfg.hourly_wage == 1600
     assert cfg.default_transport == 400
 

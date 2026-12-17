@@ -25,6 +25,8 @@ class Workplace:
     name: str
     hourly_wage: int = 1200
     default_transport: int = 500
+    night_rate_bonus: float = 0.25
+    holiday_hourly_bonus: int = 0
 
 
 @dataclass
@@ -48,6 +50,8 @@ class SalaryConfig:
     def __post_init__(self) -> None:
         self.hourly_wage = max(0, int(self.hourly_wage))
         self.default_transport = max(0, int(self.default_transport))
+        self.night_rate_bonus = max(0.0, float(self.night_rate_bonus))
+        self.holiday_hourly_bonus = max(0, int(getattr(self, "holiday_hourly_bonus", 0) or 0))
         if not self.workplaces:
             self.workplaces = [
                 Workplace(
@@ -55,6 +59,8 @@ class SalaryConfig:
                     name=DEFAULT_WORKPLACE_NAME,
                     hourly_wage=self.hourly_wage,
                     default_transport=self.default_transport,
+                    night_rate_bonus=self.night_rate_bonus,
+                    holiday_hourly_bonus=self.holiday_hourly_bonus,
                 )
             ]
             self.active_workplace_id = DEFAULT_WORKPLACE_ID
@@ -63,6 +69,8 @@ class SalaryConfig:
             self.active_workplace_id = active.id
             self.hourly_wage = max(0, int(active.hourly_wage))
             self.default_transport = max(0, int(active.default_transport))
+            self.night_rate_bonus = max(0.0, float(getattr(active, "night_rate_bonus", self.night_rate_bonus)))
+            self.holiday_hourly_bonus = max(0, int(getattr(active, "holiday_hourly_bonus", self.holiday_hourly_bonus) or 0))
 
     def _find_workplace(self, workplace_id: str) -> Workplace | None:
         for wp in self.workplaces:
@@ -83,6 +91,8 @@ class SalaryConfig:
         self.active_workplace_id = wp.id
         self.hourly_wage = wp.hourly_wage
         self.default_transport = wp.default_transport
+        self.night_rate_bonus = max(0.0, float(getattr(wp, "night_rate_bonus", 0.0)))
+        self.holiday_hourly_bonus = max(0, int(getattr(wp, "holiday_hourly_bonus", 0) or 0))
         return wp
 
     def add_workplace(
@@ -90,6 +100,8 @@ class SalaryConfig:
         name: str,
         hourly_wage: int,
         default_transport: int = 0,
+        night_rate_bonus: float = 0.25,
+        holiday_hourly_bonus: int = 0,
     ) -> Workplace:
         cleaned_name = name.strip()
         if not cleaned_name:
@@ -101,6 +113,8 @@ class SalaryConfig:
             name=cleaned_name,
             hourly_wage=wage,
             default_transport=transport,
+            night_rate_bonus=max(0.0, float(night_rate_bonus)),
+            holiday_hourly_bonus=max(0, int(holiday_hourly_bonus)),
         )
         self.workplaces.append(wp)
         self.set_active_workplace(wp.id)
@@ -113,6 +127,8 @@ class SalaryConfig:
         name: str | None = None,
         hourly_wage: int | None = None,
         default_transport: int | None = None,
+        night_rate_bonus: float | None = None,
+        holiday_hourly_bonus: int | None = None,
     ) -> Workplace:
         wp = self._find_workplace(workplace_id)
         if wp is None:
@@ -126,9 +142,15 @@ class SalaryConfig:
             wp.hourly_wage = max(0, int(hourly_wage))
         if default_transport is not None:
             wp.default_transport = max(0, int(default_transport))
+        if night_rate_bonus is not None:
+            wp.night_rate_bonus = max(0.0, float(night_rate_bonus))
+        if holiday_hourly_bonus is not None:
+            wp.holiday_hourly_bonus = max(0, int(holiday_hourly_bonus))
         if wp.id == self.active_workplace_id:
             self.hourly_wage = wp.hourly_wage
             self.default_transport = wp.default_transport
+            self.night_rate_bonus = max(0.0, float(getattr(wp, "night_rate_bonus", 0.0)))
+            self.holiday_hourly_bonus = max(0, int(getattr(wp, "holiday_hourly_bonus", 0) or 0))
         return wp
 
     def remove_workplace(self, workplace_id: str) -> Workplace:
@@ -899,6 +921,8 @@ def deserialize_app_state(raw_text: str) -> tuple[SalaryConfig, list[ShiftRecord
                         default_transport=max(
                             0, int(wp_item.get("default_transport", 0))
                         ),
+                        night_rate_bonus=max(0.0, float(wp_item.get("night_rate_bonus", cfg_raw.get("night_rate_bonus", 0.25)))),
+                        holiday_hourly_bonus=max(0, int(wp_item.get("holiday_hourly_bonus", cfg_raw.get("holiday_hourly_bonus", 0)))),
                     )
                 )
             except (TypeError, ValueError):
